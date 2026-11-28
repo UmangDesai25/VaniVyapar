@@ -1,0 +1,26 @@
+services:
+  web:
+    build: .
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      - NODE_ENV=production
+      - PORT=8000
+    volumes:
+      - vanivyapar-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./server
+          target: /app/server
+        - action: rebuild
+          path: package.json
+
+volumes:
+  vanivyapar-data:
