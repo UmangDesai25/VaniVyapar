@@ -2,9 +2,28 @@ import { Bill } from '../types';
 import { formatINR } from './currency';
 
 /**
- * Formats a bill as a WhatsApp text message
+ * Builds a standard UPI deep link for a bill amount
  */
-export function generateWhatsAppText(bill: Bill, storeName: string = 'VaniVyapar Store'): string {
+export function buildUpiPaymentLink(upiId: string, storeName: string, amount: number, billId: string): string {
+  if (!upiId || !upiId.trim()) return '';
+  const params = new URLSearchParams({
+    pa: upiId.trim(),
+    pn: storeName || 'VaniVyapar Store',
+    am: amount.toFixed(2),
+    cu: 'INR',
+    tn: `Bill ${billId}`
+  });
+  return `upi://pay?${params.toString()}`;
+}
+
+/**
+ * Formats a bill as a WhatsApp text message (including optional UPI payment link)
+ */
+export function generateWhatsAppText(
+  bill: Bill,
+  storeName: string = 'VaniVyapar Store',
+  upiId?: string
+): string {
   const dateFormatted = new Date(bill.createdAt).toLocaleString('en-IN', {
     day: 'numeric',
     month: 'short',
@@ -26,13 +45,33 @@ export function generateWhatsAppText(bill: Bill, storeName: string = 'VaniVyapar
   ];
 
   bill.items.forEach((item, idx) => {
+    const gstLabel = typeof item.gstRate === 'number' && item.gstRate > 0 ? ` [GST ${item.gstRate}%]` : '';
+    const unitLabel = item.unit ? ` ${item.unit}` : '';
     lines.push(
-      `${idx + 1}. *${item.name}*\n   ${item.qty} × ${formatINR(item.sellingPrice)} = *${formatINR(item.subtotal)}*`
+      `${idx + 1}. *${item.name}*${gstLabel}\n   ${item.qty}${unitLabel} × ${formatINR(item.sellingPrice)} = *${formatINR(item.subtotal)}*`
     );
   });
 
   lines.push(`━━━━━━━━━━━━━━━━━━━━━━━━━`);
+  if (bill.gstAmount && bill.gstAmount > 0) {
+    const sub = bill.subtotalAmount ?? bill.totalAmount - bill.gstAmount;
+    lines.push(`Subtotal: ${formatINR(sub)}`);
+    lines.push(`GST Tax: ${formatINR(bill.gstAmount)}`);
+  }
   lines.push(`*GRAND TOTAL: ${formatINR(bill.totalAmount)}*`);
+
+  if (upiId && upiId.trim()) {
+    const upiLink = buildUpiPaymentLink(upiId, storeName, bill.totalAmount, bill.id);
+    lines.push(`━━━━━━━━━━━━━━━━━━━━━━━━━`);
+    if (bill.paymentMode === 'Udhaar' || bill.paymentMode === 'UPI') {
+      lines.push(`💳 *Pay ${formatINR(bill.totalAmount)} via UPI:*`);
+      lines.push(`UPI ID: ${upiId.trim()}`);
+      lines.push(upiLink);
+    } else {
+      lines.push(`💳 Store UPI ID: ${upiId.trim()}`);
+    }
+  }
+
   lines.push(`━━━━━━━━━━━━━━━━━━━━━━━━━`);
   lines.push(`🙏 _Thank you for shopping with us!_`);
   lines.push(`⚡ _Powered by VaniVyapar_`);
@@ -43,8 +82,13 @@ export function generateWhatsAppText(bill: Bill, storeName: string = 'VaniVyapar
 /**
  * Generates WhatsApp API share link with fallback to web share
  */
-export function getWhatsAppShareUrl(bill: Bill, phone?: string): string {
-  const text = encodeURIComponent(generateWhatsAppText(bill));
+export function getWhatsAppShareUrl(
+  bill: Bill,
+  phone?: string,
+  storeName: string = 'VaniVyapar Store',
+  upiId?: string
+): string {
+  const text = encodeURIComponent(generateWhatsAppText(bill, storeName, upiId));
   if (phone && phone.trim()) {
     const cleanPhone = phone.replace(/[^0-9]/g, '');
     const fullPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
@@ -96,6 +140,11 @@ export function generatePlainTextReceipt(bill: Bill, storeName: string = 'VANIVY
   });
 
   lines.push(divider);
+  if (bill.gstAmount && bill.gstAmount > 0) {
+    const sub = bill.subtotalAmount ?? bill.totalAmount - bill.gstAmount;
+    lines.push(padRow('SUBTOTAL', '', '', `Rs. ${sub.toFixed(2)}`));
+    lines.push(padRow('GST TAX', '', '', `Rs. ${bill.gstAmount.toFixed(2)}`));
+  }
   lines.push(padRow('GRAND TOTAL', '', '', `Rs. ${bill.totalAmount.toFixed(2)}`));
   lines.push(border);
   lines.push(centerText('Thank You! Visit Again.', 40));

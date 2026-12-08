@@ -35,44 +35,23 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
     setIsProcessing(true);
     const lineResults: BulkLineResult[] = [];
 
-    // Sequential processing: each step executes in order
     for (const line of rawLines) {
       try {
         const parsed = parseRestockCommand(line);
         if (parsed.type === 'restock') {
           const res = applyRestock(parsed.productName, parsed.qty, parsed.totalCost);
-          lineResults.push({
-            line,
-            status: 'success',
-            message: res.bannerMessage
-          });
+          lineResults.push({ line, status: 'success', message: res.bannerMessage });
         } else if (parsed.type === 'deduct') {
           const res = deductStock(parsed.productName, parsed.qty, false);
-          lineResults.push({
-            line,
-            status: res.success ? 'success' : 'error',
-            message: res.message
-          });
+          lineResults.push({ line, status: res.success ? 'success' : 'error', message: res.message });
         } else if (parsed.type === 'damage') {
           const res = deductStock(parsed.productName, parsed.qty, true);
-          lineResults.push({
-            line,
-            status: res.success ? 'success' : 'error',
-            message: res.message
-          });
+          lineResults.push({ line, status: res.success ? 'success' : 'error', message: res.message });
         } else {
-          lineResults.push({
-            line,
-            status: 'error',
-            message: 'Unrecognized purchase syntax'
-          });
+          lineResults.push({ line, status: 'error', message: 'Unrecognized purchase syntax' });
         }
       } catch (err: any) {
-        lineResults.push({
-          line,
-          status: 'error',
-          message: err.message || 'Processing failed'
-        });
+        lineResults.push({ line, status: 'error', message: err.message || 'Processing failed' });
       }
     }
 
@@ -90,36 +69,27 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
   return (
     <div
       data-testid="bulk-stock-modal"
-      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-fade-in"
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-fade-in"
     >
-      <div className="bg-obsidian-900 border border-obsidian-600 rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="p-4 border-b border-obsidian-700 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="p-2 rounded-xl bg-ember/20 text-ember border border-ember/30">
+      <div className="bg-surface border border-line rounded-3xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-calm-lg overflow-hidden">
+        <div className="p-4 border-b border-line flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-calm-50 dark:bg-calm-800/30 text-calm-600">
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-condensed font-bold text-lg text-white uppercase tracking-wide">
-                Bulk Stock & Purchase Entry
-              </h3>
-              <p className="text-[11px] text-slate-400">
-                Paste supplier invoices or handwritten purchase lists
-              </p>
+              <h3 className="font-bold text-base text-ink">Bulk Stock &amp; Purchase Entry</h3>
+              <p className="text-[11px] text-ink-muted">Paste supplier invoices or handwritten purchase lists</p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-obsidian-800 transition-colors"
-          >
+          <button onClick={onClose} className="p-1.5 rounded-xl text-ink-muted hover:text-ink hover:bg-surface-muted">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Content Body */}
         <div className="p-4 overflow-y-auto flex-1 space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-slate-300 mb-1.5 font-mono uppercase">
+            <label className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Purchase List (1 command per line)
             </label>
             <textarea
@@ -128,21 +98,15 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
               value={text}
               onChange={e => setText(e.target.value)}
               placeholder="Bought 15 Ballpens for 75 rupees&#10;Bought 5 ballpens&#10;Damaged 2 Maggi"
-              className="w-full p-3 rounded-xl bg-obsidian-950 border border-obsidian-700 focus:border-ember text-sm text-white font-mono placeholder-slate-600 outline-none leading-relaxed resize-none shadow-inner"
+              className="w-full p-3 rounded-2xl bg-surface-subtle border border-line focus:border-calm-600 text-sm text-ink font-mono placeholder-ink-muted outline-none leading-relaxed resize-none"
             />
-            <p className="text-[11px] text-slate-500 mt-1">
-              Tip: Sequential dependencies work! If line 1 creates an item, line 2 immediately recognizes it.
-            </p>
           </div>
 
-          {/* Results Summary and Log */}
           {results && (
-            <div className="space-y-2 pt-2 border-t border-obsidian-800">
+            <div className="space-y-2 pt-2 border-t border-line">
               <div className="flex items-center justify-between px-1">
-                <span className="text-xs font-mono font-bold uppercase text-slate-300">
-                  Batch Execution Log
-                </span>
-                <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-obsidian-800 border border-obsidian-700 text-ember">
+                <span className="text-xs font-bold text-ink-secondary">Execution Log</span>
+                <span className="text-xs font-mono font-semibold text-calm-600">
                   {processedCount} processed · {failedCount} failed
                 </span>
               </div>
@@ -151,23 +115,21 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
                 {results.map((r, idx) => (
                   <div
                     key={idx}
-                    className={`p-2.5 rounded-lg text-xs font-mono border ${
+                    className={`p-2.5 rounded-xl text-xs font-mono border ${
                       r.status === 'success'
-                        ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
-                        : 'bg-rose-950/20 border-rose-500/30 text-rose-300'
+                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-300'
                     }`}
                   >
                     <div className="flex items-center gap-1.5 mb-0.5 font-bold">
                       {r.status === 'success' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                       )}
                       <span className="truncate">"{r.line}"</span>
                     </div>
-                    <p className="text-[11px] text-slate-400 pl-5 leading-normal">
-                      {r.message}
-                    </p>
+                    <p className="text-[11px] opacity-85 pl-5 leading-normal">{r.message}</p>
                   </div>
                 ))}
               </div>
@@ -175,19 +137,15 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
           )}
         </div>
 
-        {/* Footer Actions */}
-        <div className="p-4 border-t border-obsidian-700 bg-obsidian-950/60 flex items-center justify-end gap-2">
-          <button
-            onClick={onClose}
-            className="px-4 py-2.5 rounded-xl bg-obsidian-800 hover:bg-obsidian-700 text-slate-300 hover:text-white text-xs font-semibold transition-colors"
-          >
+        <div className="p-4 border-t border-line bg-surface-subtle flex items-center justify-end gap-2">
+          <button onClick={onClose} className="px-4 py-2.5 rounded-xl bg-surface border border-line text-ink-secondary hover:text-ink text-xs font-semibold">
             Close
           </button>
           <button
             data-testid="execute-bulk-stock-button"
             disabled={isProcessing || !text.trim()}
             onClick={handleProcess}
-            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-ember to-ember-dark hover:from-ember-light hover:to-ember text-white text-xs font-bold font-condensed uppercase tracking-wider flex items-center gap-1.5 shadow-ember-glow active:scale-95 transition-all disabled:opacity-50"
+            className="px-5 py-2.5 rounded-xl bg-calm-600 hover:bg-calm-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
           >
             {isProcessing ? (
               <>
@@ -197,7 +155,7 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
             ) : (
               <>
                 <Play className="w-3.5 h-3.5 fill-white" />
-                <span>Process Purchase List</span>
+                <span>Process List</span>
               </>
             )}
           </button>

@@ -20,7 +20,8 @@ const NUMBER_MAP: Record<string, number> = {
   'gyarah': 11, 'barah': 12, 'terah': 13, 'choudah': 14, 'pandrah': 15,
   'solah': 16, 'satrah': 17, 'atharah': 18, 'unnees': 19, 'bees': 20,
   'pachees': 25, 'tees': 30, 'chalis': 40, 'pachas': 50, 'sau': 100,
-  'aadha': 0.5, 'paav': 0.25, 'sava': 1.25, 'dedh': 1.5, 'dhai': 2.5,
+  'aadha': 0.5, 'adha': 0.5, 'paav': 0.25, 'pao': 0.25, 'pav': 0.25,
+  'sava': 1.25, 'dedh': 1.5, 'dhai': 2.5, 'paune': 0.75,
 
   // Gujarati
   'ek\u0aa1': 1, 'be': 2, 'tran': 3, 'char_gu': 4,
@@ -43,43 +44,113 @@ function isLookalikeAmbiguous(n: number): [number, number] | null {
 }
 
 // ============================================================
-// Unit Normalization
+// Unit Normalization (Loose Weights, Volumes & Regional Packs)
 // ============================================================
 const UNIT_MAP: Record<string, string> = {
-  'kg': 'kg', 'kilo': 'kg', 'kgs': 'kg', 'kilogram': 'kg', 'kilograms': 'kg',
-  'gram': 'gm', 'grams': 'gm', 'gm': 'gm', 'g': 'gm',
-  'liter': 'L', 'litre': 'L', 'liters': 'L', 'litres': 'L', 'l': 'L',
-  'ml': 'ml', 'milliliter': 'ml', 'millilitre': 'ml',
-  'dozen': 'dz', 'dz': 'dz',
+  'kg': 'kg', 'kilo': 'kg', 'kilos': 'kg', 'kgs': 'kg', 'kilogram': 'kg', 'kilograms': 'kg', 'किलो': 'kg',
+  'gram': 'gm', 'grams': 'gm', 'gm': 'gm', 'gms': 'gm', 'g': 'gm', 'ग्राम': 'gm',
+  'liter': 'L', 'litre': 'L', 'liters': 'L', 'litres': 'L', 'ltr': 'L', 'ltrs': 'L', 'l': 'L', 'लीटर': 'L',
+  'ml': 'ml', 'milliliter': 'ml', 'millilitre': 'ml', 'milliliters': 'ml', 'millilitres': 'ml',
+  'dozen': 'dz', 'darjan': 'dz', 'dz': 'dz', 'दर्जन': 'dz',
+  'peti': 'peti', 'carton': 'peti', 'crate': 'peti', 'case': 'peti', 'पेटी': 'peti',
+  'bora': 'bora', 'bori': 'bora', 'katta': 'bora',
   'packet': 'pkt', 'packets': 'pkt', 'pkt': 'pkt', 'pkts': 'pkt',
   'piece': 'pcs', 'pieces': 'pcs', 'pcs': 'pcs', 'pc': 'pcs',
-  'half': 'half',
+  'box': 'box', 'dabba': 'box', 'bottle': 'btl', 'btl': 'btl', 'pouch': 'pouch', 'can': 'can',
   // Gujarati / Hindi units
   'kilo_gu': 'kg', '\u0ab5\u0abe\u0aa1\u0a95\u0ac0': 'pkt',
 };
 
 function extractUnit(text: string): { cleanText: string; unit?: string } {
-  const lowerWords = text.toLowerCase().split(/\s+/);
+  const lowerWords = text.toLowerCase().split(/\s+/).filter(Boolean);
   for (let i = 0; i < lowerWords.length; i++) {
     const w = lowerWords[i].replace(/[^a-zA-Z\u0900-\u097F\u0A80-\u0AFF]/g, '');
     if (UNIT_MAP[w]) {
       const unit = UNIT_MAP[w];
       lowerWords.splice(i, 1);
-      return { cleanText: lowerWords.join(' '), unit };
+      // Remove filler prepositions left behind like "of" or "ka" / "ki"
+      const cleaned = lowerWords.filter(token => !['of'].includes(token)).join(' ').trim();
+      return { cleanText: cleaned, unit };
     }
   }
   return { cleanText: text };
 }
 
+/**
+ * Converts loose sub-units to the catalog product's stocked unit when applicable:
+ * e.g., "250 gram dal" on Dal stocked per "kg" -> 0.25 kg
+ *       "500 ml oil" on Oil stocked per "L" -> 0.5 L
+ */
+function resolveLooseQuantityForProduct(
+  qty: number,
+  parsedUnit: string | undefined,
+  product: Product
+): { qty: number; unit?: string } {
+  const prodUnit = (product.unit || '').trim();
+  const isKgProduct = prodUnit === 'kg' || /\b1\s*kg\b|\bkg\b/i.test(product.name);
+  const isLitreProduct = prodUnit === 'L' || /\b1\s*(l|litre|liter)\b/i.test(product.name);
+
+  if (parsedUnit === 'gm' && isKgProduct) {
+    return { qty: Math.round((qty / 1000) * 1000) / 1000, unit: 'kg' };
+  }
+  if (parsedUnit === 'ml' && isLitreProduct) {
+    return { qty: Math.round((qty / 1000) * 1000) / 1000, unit: 'L' };
+  }
+  if (parsedUnit === 'kg' && prodUnit === 'gm') {
+    return { qty: Math.round(qty * 1000 * 100) / 100, unit: 'gm' };
+  }
+  if (parsedUnit === 'L' && prodUnit === 'ml') {
+    return { qty: Math.round(qty * 1000 * 100) / 100, unit: 'ml' };
+  }
+  if (parsedUnit === 'dz' && (prodUnit === 'pcs' || !prodUnit)) {
+    return { qty: Math.round(qty * 12 * 100) / 100, unit: 'pcs' };
+  }
+  return { qty: Math.round(qty * 1000) / 1000, unit: parsedUnit || prodUnit || undefined };
+}
+
 // ============================================================
-// Multilingual word-to-number normalizer
+// Multilingual word-to-number & fractional expression normalizer
 // ============================================================
 export function wordsToNumbers(text: string, _locale?: Locale): string {
-  let lower = text.toLowerCase();
+  let lower = text.toLowerCase().trim();
+
+  // Separate attached number+unit tokens: "250g", "250gm", "500ml", "1.5kg", "2L"
+  lower = lower.replace(
+    /(\d+(?:\.\d+)?)\s*(kg|kgs|kilo|kilos|kilogram|kilograms|gm|gms|gram|grams|g|ml|milliliter|millilitre|litre|litres|liter|liters|ltr|l|peti|dz|dozen|box|pkt|pkts)\b/gi,
+    '$1 $2'
+  );
+
+  // Normalize symbolic fractions
+  lower = lower.replace(/\b(\d+)\s+1\/2\b/g, (_, n) => String(Number(n) + 0.5));
+  lower = lower.replace(/\b1\/2\b/g, '0.5');
+  lower = lower.replace(/\b1\/4\b/g, '0.25');
+  lower = lower.replace(/\b3\/4\b/g, '0.75');
+
+  // Normalize compound Indian fractional expressions BEFORE single-word lookup
+  lower = lower.replace(/\b(?:ek|1)\s+(?:paav|pao|pav)\b/gi, '0.25');
+  lower = lower.replace(/\b(?:ek|1)\s+(?:aadha|adha|half)\b/gi, '0.5');
+  lower = lower.replace(/\bpaune\s+(?:do|2)\b/gi, '1.75');
+  lower = lower.replace(/\bpaune\s+(?:teen|3)\b/gi, '2.75');
+  lower = lower.replace(/\bpaune\s+(?:char|chaar|4)\b/gi, '3.75');
+  lower = lower.replace(/\bpaune\s+(?:paanch|panch|5)\b/gi, '4.75');
+  lower = lower.replace(/\bsava\s+(?:do|2)\b/gi, '2.25');
+  lower = lower.replace(/\bsava\s+(?:teen|3)\b/gi, '3.25');
+  lower = lower.replace(/\bsava\s+(?:char|chaar|4)\b/gi, '4.25');
+  lower = lower.replace(/\bsadhe\s+(?:teen|3)\b/gi, '3.5');
+  lower = lower.replace(/\bsadhe\s+(?:char|chaar|4)\b/gi, '4.5');
+  lower = lower.replace(/\bsadhe\s+(?:paanch|panch|5)\b/gi, '5.5');
+  lower = lower.replace(/\bsadhe\s+(?:chhah|che|6)\b/gi, '6.5');
+  lower = lower.replace(/\bsadhe\s+(?:saat|sat|7)\b/gi, '7.5');
+  lower = lower.replace(/\bsadhe\s+(?:aath|ath|8)\b/gi, '8.5');
+  lower = lower.replace(/\bsadhe\s+(?:nau|9)\b/gi, '9.5');
+  lower = lower.replace(/\bsadhe\s+(?:das|10)\b/gi, '10.5');
+
+  // Protect "kar do" phrase so "do" isn't turned into "2"
+  lower = lower.replace(/\bkar\s+do\b/gi, '__KAR_DO__');
 
   // Normalize currency words across all 3 languages
   lower = lower.replace(/\b(rupaye|rupiya|rupee|rs|inr|rupees|\u0ab0\u0ac2\u0aaa\u0abf\u0aaf\u0abe|\u0ab0\u0ac2\u0aaa\u0abf\u0aaa\u0acd\u0ab0\u0a9c\u0abe)\b/gi, 'rupees');
-  lower = lower.replace(/\b(piece|pieces|packets|packet|pkt|pkts|nag|dane)\b/gi, 'quantity');
+  lower = lower.replace(/\b(nag|dane)\b/gi, 'quantity');
   lower = lower.replace(/\b(sirf|just|only|please)\b/gi, '');
 
   // Gujarati / Hindi bought/sold markers
@@ -89,16 +160,17 @@ export function wordsToNumbers(text: string, _locale?: Locale): string {
   lower = lower.replace(/\b(udhaar|udhar|\u0a89\u0aa7\u0abe\u0ab0)\b/gi, 'udhaar');
 
   // Replace number words with digits
-  const words = lower.split(/\s+/);
+  const words = lower.split(/\s+/).filter(Boolean);
   const transformed = words.map(w => {
-    const cleanWord = w.replace(/[^a-z0-9\u0900-\u097F\u0A80-\u0AFF]/g, '');
+    if (w === '__KAR_DO__') return 'kar do';
+    const cleanWord = w.replace(/[^a-z0-9.\u0900-\u097F\u0A80-\u0AFF]/g, '');
     if (NUMBER_MAP[cleanWord] !== undefined) {
       return String(NUMBER_MAP[cleanWord]);
     }
     return w;
   });
 
-  return transformed.join(' ');
+  return transformed.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 // ============================================================
@@ -128,7 +200,6 @@ export function generateAutoAliases(productName: string): string[] {
 // Udhaar voice command detector
 // ============================================================
 function detectUdhaarCommand(lower: string): { isUdhaar: boolean; customerName?: string } {
-  // "Ramesh bhai ko udhaar" / "udhaar Ramesh" / "Add to Ramesh bhai udhaar"
   const patterns = [
     /(?:udhaar|udhar)\s+(?:karo\s+)?(.+)/i,
     /(.+?)\s+(?:ko|ne|na)\s+(?:udhaar|udhar)/i,
@@ -152,7 +223,7 @@ function detectUdhaarCommand(lower: string): { isUdhaar: boolean; customerName?:
 }
 
 // ============================================================
-// Billing command parser (fully extended v2)
+// Billing command parser (hardened for loose weights & regional units)
 // ============================================================
 export function parseBillingCommand(rawInput: string, catalog: Product[], locale?: Locale): ParsedBillingCommand {
   const clean = rawInput.trim();
@@ -177,7 +248,7 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
   }
 
   // --- Remove item ---
-  const removeMatch = lower.match(/(?:remove|delete|drop|cancel|hatao|hata do|kadho)\s+(?:item\s+)?(?:(\d+)\s+)?(.+)/i);
+  const removeMatch = lower.match(/(?:remove|delete|drop|cancel|hatao|hata do|kadho)\s+(?:item\s+)?(?:(\d+(?:\.\d+)?)\s+)?(.+)/i);
   if (removeMatch) {
     const targetName = removeMatch[2].replace(/\b(ko|hatao|hata do|kadho)\b/gi, '').trim();
     const matched = findBestProductMatch(targetName, catalog);
@@ -224,18 +295,19 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
     let namePart = createMatch[2].replace(/^(just|add|bought|plus)\s+/i, '').trim();
     const price = parseFloat(createMatch[3]);
     const trailingQty = createMatch[4] ? parseFloat(createMatch[4]) : undefined;
-    const qty = trailingQty || leadingQty || 1;
+    const rawQty = trailingQty || leadingQty || 1;
 
-    // Extract unit from name part
     const { cleanText, unit } = extractUnit(namePart);
     namePart = cleanText;
 
-    // Check if already in catalog — if yes, use catalog price (Catalogue-Locked Pricing)
     const existing = findBestProductMatch(namePart, catalog);
     if (existing && existing.score >= 0.85) {
-      const anomaly = isLookalikeAmbiguous(qty) ? {
-        originalQty: qty,
-        alternateQty: isLookalikeAmbiguous(qty)![0] === qty ? isLookalikeAmbiguous(qty)![1] : isLookalikeAmbiguous(qty)![0],
+      const resolved = resolveLooseQuantityForProduct(rawQty, unit, existing.product);
+      const anomaly = isLookalikeAmbiguous(resolved.qty) ? {
+        originalQty: resolved.qty,
+        alternateQty: isLookalikeAmbiguous(resolved.qty)![0] === resolved.qty
+          ? isLookalikeAmbiguous(resolved.qty)![1]
+          : isLookalikeAmbiguous(resolved.qty)![0],
         reason: 'Ambiguous quantity'
       } : undefined;
       return {
@@ -243,14 +315,13 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
         rawText: clean,
         productName: existing.product.name,
         matchedProduct: existing.product,
-        qty,
-        unit,
-        price: existing.product.sellingPrice, // CATALOGUE-LOCKED
+        qty: resolved.qty,
+        unit: resolved.unit,
+        price: existing.product.sellingPrice,
         anomaly
       };
     }
 
-    // Check price anomaly (> 30% deviation from catalog average)
     const avgCatalogPrice = catalog.length > 0
       ? catalog.reduce((s, p) => s + p.sellingPrice, 0) / catalog.length
       : 0;
@@ -261,14 +332,14 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
       rawText: clean,
       productName: capitalizeWords(namePart),
       price,
-      qty,
+      qty: rawQty,
       unit,
       anomaly: priceAnomaly ? { reason: `Price ₹${price} deviates significantly from catalog average ₹${avgCatalogPrice.toFixed(0)}` } : undefined,
       udhaarCustomerName: udhaarResult.isUdhaar ? udhaarResult.customerName : undefined
     };
   }
 
-  // --- Known items: Catalogue-Locked Pricing (price always from catalog) ---
+  // --- Known & loose-weight items ---
   const leadingQtyMatch = lower.match(/^(\d+(?:\.\d+)?)\s+(.+)$/);
   const trailingQtyMatch = lower.match(/^(.+?)\s+(\d+(?:\.\d+)?)$/);
 
@@ -289,18 +360,19 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
 
   queryName = queryName.replace(/^(just|add|please add|put)\s+/i, '').trim();
 
-  // Extract unit if present
+  // Extract unit if present (supports kg, gm, L, ml, peti, dz, bora, pkt, etc.)
   const unitResult = extractUnit(queryName);
   queryName = unitResult.cleanText;
   parsedUnit = unitResult.unit;
 
   const match = findBestProductMatch(queryName, catalog);
   if (match) {
-    const anomaly = isLookalikeAmbiguous(parsedQty) ? {
-      originalQty: parsedQty,
-      alternateQty: isLookalikeAmbiguous(parsedQty)![0] === parsedQty
-        ? isLookalikeAmbiguous(parsedQty)![1]
-        : isLookalikeAmbiguous(parsedQty)![0],
+    const resolved = resolveLooseQuantityForProduct(parsedQty, parsedUnit, match.product);
+    const anomaly = isLookalikeAmbiguous(resolved.qty) ? {
+      originalQty: resolved.qty,
+      alternateQty: isLookalikeAmbiguous(resolved.qty)![0] === resolved.qty
+        ? isLookalikeAmbiguous(resolved.qty)![1]
+        : isLookalikeAmbiguous(resolved.qty)![0],
       reason: 'Ambiguous quantity'
     } : undefined;
 
@@ -309,9 +381,9 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
       rawText: clean,
       productName: match.product.name,
       matchedProduct: match.product,
-      qty: parsedQty,
-      unit: parsedUnit,
-      price: match.product.sellingPrice, // CATALOGUE-LOCKED PRICING
+      qty: resolved.qty,
+      unit: resolved.unit,
+      price: match.product.sellingPrice,
       anomaly
     };
   }
@@ -328,8 +400,22 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
   };
 }
 
+/**
+ * Splits multi-item spoken phrases like "paav kilo cheeni aur 250 gram dal"
+ */
+export function parseBillingCommands(rawInput: string, catalog: Product[], locale?: Locale): ParsedBillingCommand[] {
+  const parts = rawInput
+    .split(/\s*(?:,|\band\b|\baur\b|\bplus\b)\s*/i)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (parts.length <= 1) {
+    return [parseBillingCommand(rawInput, catalog, locale)];
+  }
+  return parts.map(part => parseBillingCommand(part, catalog, locale));
+}
+
 // ============================================================
-// Restock parser (extended v2)
+// Restock parser (extended for loose weights & regional packs)
 // ============================================================
 export interface ParsedRestockCommand {
   type: 'restock' | 'deduct' | 'damage' | 'unknown';
@@ -384,6 +470,13 @@ export function parseRestockCommand(rawInput: string, locale?: Locale): ParsedRe
 // ============================================================
 // Utilities
 // ============================================================
+export function formatProductName(name: string): string {
+  return name
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/(^|[\s\-\/])([a-z])/g, (_, sep, ch) => `${sep}${ch.toUpperCase()}`);
+}
+
 export function capitalizeWords(str: string): string {
   return str
     .split(' ')

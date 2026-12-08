@@ -26,46 +26,47 @@ const ToastItem: React.FC<{ toast: ToastMessage; onDismiss: () => void }> = ({ t
   const getIcon = () => {
     switch (toast.type) {
       case 'success':
-        return <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />;
+        return <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />;
       case 'warning':
+        return <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />;
       case 'error':
-        return <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />;
+        return <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />;
       case 'info':
       default:
-        return <Info className="w-4 h-4 text-ember shrink-0" />;
+        return <Info className="w-4 h-4 text-calm-600 shrink-0" />;
     }
   };
 
   const getBorderColor = () => {
     switch (toast.type) {
       case 'success':
-        return 'border-emerald-500/50 bg-obsidian-800 shadow-emerald-950/40';
+        return 'border-emerald-500/40';
       case 'error':
-        return 'border-rose-500/50 bg-obsidian-800 shadow-rose-950/40';
+        return 'border-rose-500/40';
       case 'warning':
-        return 'border-amber-500/50 bg-obsidian-800 shadow-amber-950/40';
+        return 'border-amber-500/40';
       default:
-        return 'border-ember/50 bg-obsidian-800 shadow-ember-950/40';
+        return 'border-calm-500/40';
     }
   };
 
   return (
     <div
       data-testid="toast-notification"
-      className={`pointer-events-auto max-w-sm w-full border rounded-xl p-3 shadow-xl backdrop-blur-md flex items-center justify-between gap-3 animate-bounce-in transition-all ${getBorderColor()}`}
+      className={`pointer-events-auto max-w-sm w-full bg-surface border rounded-2xl p-3.5 shadow-calm-lg flex items-center justify-between gap-3 animate-fade-in ${getBorderColor()}`}
     >
       <div className="flex items-center gap-2.5">
         {getIcon()}
         <div>
           {toast.title && (
-            <p className="text-xs font-bold text-white uppercase tracking-wider">{toast.title}</p>
+            <p className="text-xs font-bold text-ink">{toast.title}</p>
           )}
-          <p className="text-xs text-slate-200">{toast.message}</p>
+          <p className="text-xs text-ink-secondary">{toast.message}</p>
         </div>
       </div>
       <button
         onClick={onDismiss}
-        className="p-1 rounded text-slate-400 hover:text-white hover:bg-obsidian-700 transition-colors"
+        className="p-1 rounded-lg text-ink-muted hover:text-ink hover:bg-surface-muted transition-colors"
       >
         <X className="w-3.5 h-3.5" />
       </button>

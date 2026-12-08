@@ -2,11 +2,44 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F8FAFC;
+  --bg-surface-muted: #F1F5F9;
+  --text-ink: #0F172A;
+  --text-ink-secondary: #475569;
+  --text-ink-muted: #64748B;
+  --border-line: #E2E8F0;
+  --border-line-strong: #CBD5E1;
+  --accent-50: #F5F3FF;
+  --accent-100: #EDE9FE;
+  --accent-200: #DDD6FE;
+  --accent-500: #8B5CF6;
+  --accent-600: #7C3AED;
+  --accent-700: #6D28D9;
+  --accent-800: #5B21B6;
+  --accent-glow: rgba(124, 58, 237, 0.22);
+}
+
+.dark {
+  --bg-canvas: #0D131A;
+  --bg-surface: #141C26;
+  --bg-surface-subtle: #19222E;
+  --bg-surface-muted: #1E2937;
+  --text-ink: #F1F5F9;
+  --text-ink-secondary: #CBD5E1;
+  --text-ink-muted: #94A3B8;
+  --border-line: #233042;
+  --border-line-strong: #334155;
+}
+
 @layer base {
   body {
-    background-color: #0C0F17;
-    color: #F8FAFC;
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-ink);
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+    transition: background-color 0.2s ease, color 0.2s ease;
   }
 }
 
@@ -21,5 +54,9 @@
 
 /* Mobile Safe Padding */
 .pb-safe {
-  padding-bottom: env(safe-area-inset-bottom, 1rem);
+  padding-bottom: env(safe-area-inset-bottom, 0.75rem);
+}
+
+.h-safe-bottom {
+  height: env(safe-area-inset-bottom, 0px);
 }

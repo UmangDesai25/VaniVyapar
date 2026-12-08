@@ -122,19 +122,55 @@ function findBestProductMatch(query, catalogList) {
 }
 
 const HINDI_MAP = {
-  'ek': 1, 'do': 2, 'teen': 3, 'char': 4, 'paanch': 5,
+  'ek': 1, 'do': 2, 'teen': 3, 'char': 4, 'chaar': 4, 'paanch': 5, 'panch': 5,
   'che': 6, 'saat': 7, 'aath': 8, 'nau': 9, 'das': 10,
-  'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5
+  'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+  'half': 0.5, 'quarter': 0.25, 'aadha': 0.5, 'adha': 0.5,
+  'paav': 0.25, 'pao': 0.25, 'pav': 0.25, 'sava': 1.25, 'dedh': 1.5, 'dhai': 2.5, 'paune': 0.75
 };
 
+const UNIT_MAP = {
+  'kg': 'kg', 'kilo': 'kg', 'kgs': 'kg', 'kilogram': 'kg', 'kilograms': 'kg',
+  'gram': 'gm', 'grams': 'gm', 'gm': 'gm', 'g': 'gm',
+  'liter': 'L', 'litre': 'L', 'liters': 'L', 'litres': 'L', 'ltr': 'L', 'l': 'L',
+  'ml': 'ml', 'dozen': 'dz', 'darjan': 'dz', 'dz': 'dz',
+  'peti': 'peti', 'carton': 'peti', 'crate': 'peti', 'box': 'box', 'pkt': 'pkt'
+};
+
+function extractUnit(text) {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i].replace(/[^a-zA-Z]/g, '');
+    if (UNIT_MAP[w]) {
+      const unit = UNIT_MAP[w];
+      words.splice(i, 1);
+      return { cleanText: words.filter(t => t !== 'of').join(' ').trim(), unit };
+    }
+  }
+  return { cleanText: text };
+}
+
+function resolveLooseQuantityForProduct(qty, parsedUnit, product) {
+  const prodUnit = (product.unit || '').trim();
+  const isKg = prodUnit === 'kg' || /\bkg\b/i.test(product.name);
+  const isL = prodUnit === 'L' || /\b(l|litre|liter)\b/i.test(product.name);
+  if (parsedUnit === 'gm' && isKg) return { qty: Math.round((qty / 1000) * 1000) / 1000, unit: 'kg' };
+  if (parsedUnit === 'ml' && isL) return { qty: Math.round((qty / 1000) * 1000) / 1000, unit: 'L' };
+  if (parsedUnit === 'dz' && (prodUnit === 'pcs' || !prodUnit)) return { qty: Math.round(qty * 12 * 100) / 100, unit: 'pcs' };
+  return { qty: Math.round(qty * 1000) / 1000, unit: parsedUnit || prodUnit || undefined };
+}
+
 function wordsToNumbers(text) {
-  let lower = text.toLowerCase();
+  let lower = text.toLowerCase().trim();
+  lower = lower.replace(/(\d+(?:\.\d+)?)\s*(kg|kgs|kilo|gm|gram|grams|g|ml|litre|liters|liter|ltr|l|peti|dz|dozen)\b/gi, '$1 $2');
+  lower = lower.replace(/\b(?:ek|1)\s+(?:paav|pao|pav)\b/gi, '0.25');
+  lower = lower.replace(/\bpaune\s+(?:do|2)\b/gi, '1.75');
   lower = lower.replace(/\b(rupaye|rupiya|rupee|rs|inr)\b/gi, 'rupees');
-  lower = lower.replace(/\b(piece|pieces|packets|packet|pkt|pkts|nag|dane)\b/gi, 'quantity');
+  lower = lower.replace(/\b(nag|dane)\b/gi, 'quantity');
   lower = lower.replace(/\b(sirf|just|only)\b/gi, '');
-  const words = lower.split(/\s+/);
+  const words = lower.split(/\s+/).filter(Boolean);
   return words.map(w => {
-    const clean = w.replace(/[^a-z0-9]/g, '');
+    const clean = w.replace(/[^a-z0-9.]/g, '');
     return HINDI_MAP[clean] !== undefined ? String(HINDI_MAP[clean]) : w;
   }).join(' ');
 }
@@ -185,13 +221,16 @@ function parseBillingCommand(raw, catalogList) {
     queryName = trailingQtyMatch[1].trim();
   }
   queryName = queryName.replace(/^(just|add)\s+/i, '').trim();
+  const unitRes = extractUnit(queryName);
+  queryName = unitRes.cleanText;
 
   const match = findBestProductMatch(queryName, catalogList);
   if (match) {
-    return { type: 'add_item', matchedProduct: match.product, qty: parsedQty };
+    const resolved = resolveLooseQuantityForProduct(parsedQty, unitRes.unit, match.product);
+    return { type: 'add_item', matchedProduct: match.product, qty: resolved.qty, unit: resolved.unit };
   }
 
-  return { type: 'unknown', productName: queryName, qty: parsedQty, needsPriceFallback: true };
+  return { type: 'unknown', productName: queryName, qty: parsedQty, unit: unitRes.unit, needsPriceFallback: true };
 }
 
 function parseRestockCommand(raw) {
@@ -313,4 +352,40 @@ console.log('🧪 Starting VaniVyapar NLP & Weighted Average Tests...\n');
   console.log('✔ Test 8 Passed: "Removed 3 Amul milk" and "Damaged 2 Maggi"');
 }
 
-console.log('\n🎉 ALL NLP, FUZZY MATCH, AND WEIGHTED AVERAGE TESTS PASSED SUCCESSFULLY!');
+// Test 9: Loose & regional weights ("paav kilo cheeni", "250 gram dal", "dedh kilo atta", "ek peti cold drink")
+{
+  const looseCatalog = [
+    ...catalog,
+    { id: 'prod_sugar', name: 'Sugar Cheeni', aliases: ['cheeni', 'sugar'], buyingPrice: 40, sellingPrice: 46, stock: 50, unit: 'kg' },
+    { id: 'prod_dal', name: 'Toor Dal', aliases: ['dal', 'toor dal'], buyingPrice: 120, sellingPrice: 140, stock: 30, unit: 'kg' },
+    { id: 'prod_oil', name: 'Sunflower Oil', aliases: ['oil', 'tel'], buyingPrice: 110, sellingPrice: 130, stock: 20, unit: 'L' }
+  ];
+
+  const r9a = parseBillingCommand('paav kilo cheeni', looseCatalog);
+  assert.strictEqual(r9a.type, 'add_item');
+  assert.strictEqual(r9a.matchedProduct.id, 'prod_sugar');
+  assert.strictEqual(r9a.qty, 0.25);
+  assert.strictEqual(r9a.unit, 'kg');
+
+  const r9b = parseBillingCommand('250 gram dal', looseCatalog);
+  assert.strictEqual(r9b.type, 'add_item');
+  assert.strictEqual(r9b.matchedProduct.id, 'prod_dal');
+  assert.strictEqual(r9b.qty, 0.25);
+  assert.strictEqual(r9b.unit, 'kg');
+
+  const r9c = parseBillingCommand('500ml oil', looseCatalog);
+  assert.strictEqual(r9c.type, 'add_item');
+  assert.strictEqual(r9c.matchedProduct.id, 'prod_oil');
+  assert.strictEqual(r9c.qty, 0.5);
+  assert.strictEqual(r9c.unit, 'L');
+
+  const r9d = parseBillingCommand('ek peti cold drink', looseCatalog);
+  assert.strictEqual(r9d.type, 'unknown');
+  assert.strictEqual(r9d.qty, 1);
+  assert.strictEqual(r9d.unit, 'peti');
+  assert.strictEqual(r9d.productName, 'cold drink');
+
+  console.log('✔ Test 9 Passed: "paav kilo cheeni", "250 gram dal", "500ml oil", and "ek peti cold drink"');
+}
+
+console.log('\n🎉 ALL NLP, FUZZY MATCH, LOOSE WEIGHT & WEIGHTED AVERAGE TESTS PASSED SUCCESSFULLY!');
