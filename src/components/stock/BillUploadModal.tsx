@@ -5,9 +5,9 @@ import { formatINR } from '../../utils/currency';
 import {
   ExtractedBillLine,
   parseVendorBillText,
-  recalculateLine,
-  SAMPLE_VENDOR_BILL_CSV
+  recalculateLine
 } from '../../utils/billFileParser';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 import {
   Upload, FileText, X, CheckCircle2, Trash2, Plus, Sparkles, Image as ImageIcon
 } from 'lucide-react';
@@ -18,7 +18,8 @@ interface BillUploadModalProps {
 }
 
 export const BillUploadModal: React.FC<BillUploadModalProps> = ({ isOpen, onClose }) => {
-  const { catalog, applyRestock, recordVendorPurchase, addToast } = useStore();
+  const { catalog, settings, applyRestock, recordVendorPurchase, addToast } = useStore();
+  const categoryExamples = getCategoryExamples(settings.shopCategory);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [fileName, setFileName] = useState<string>('');
@@ -77,9 +78,9 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({ isOpen, onClos
   };
 
   const handleLoadSample = () => {
-    setFileName('Patel_Wholesale_Invoice_Dec02.csv');
-    setVendorName(prev => prev || 'Patel Wholesale Agency');
-    extractAndSet(SAMPLE_VENDOR_BILL_CSV);
+    setFileName(categoryExamples.sampleInvoiceFile);
+    setVendorName(prev => prev || categoryExamples.sampleVendorName);
+    extractAndSet(categoryExamples.billUploadCsvSample);
   };
 
   const handleUpdateLine = (id: string, field: 'name' | 'qty' | 'totalCost', val: string) => {
@@ -234,7 +235,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({ isOpen, onClos
               rows={4}
               value={rawText}
               onChange={e => setRawText(e.target.value)}
-              placeholder="Balaji Masala Wafers, 20, 8.50, 170&#10;Parle-G Gold Biscuit, 30, 4.20, 126"
+              placeholder={categoryExamples.billUploadCsvPlaceholder}
               className="w-full mt-2 p-2.5 rounded-xl bg-surface border border-line text-xs font-mono text-ink outline-none"
             />
             <button

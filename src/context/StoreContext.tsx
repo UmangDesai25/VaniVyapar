@@ -12,6 +12,7 @@ import {
   ToastMessage,
   Locale,
   StoreSettings,
+  ShopCategory,
   UdhaarEntry,
   VendorEntry,
   CashBankTransaction,
@@ -21,14 +22,47 @@ import {
   StockPurchaseRecord,
   WalletTransaction,
   GatewayPaymentMethod,
-  PlanId
+  PlanId,
+  SavedAccountProfile,
+  AccountStoreSnapshot,
+  UpiVerificationStatus,
+  BillTransactionType,
+  ShopBackupPayload
 } from '../types';
-import { findBestProductMatch } from '../utils/fuzzyMatch';
+import { findBestProductMatch, normalizeText } from '../utils/fuzzyMatch';
 import { generateAutoAliases, formatProductName } from '../utils/nlpParser';
+import { formatTagId, generateUniqueTagId, findTagConflict } from '../utils/tagUtils';
 import { formatINR } from '../utils/currency';
+import {
+  toPaisa,
+  fromPaisa,
+  addRupees,
+  subRupees,
+  mulQtyPaisa,
+  calcExclusiveGstPaisa,
+  extractInclusiveGstPaisa,
+  calcWeightedAvgBuyRupees,
+  generateIdempotencyUUID
+} from '../utils/moneyMath';
+import {
+  migrateAndHydrateFromIndexedDb,
+  idbSet,
+  idbRemove
+} from '../utils/indexedDbStorage';
 import { translate, TranslationKey } from '../i18n/translations';
 import { applyCategoryPalette } from '../utils/categoryThemes';
 import { suggestGstForProduct, analyzeCatalogGst } from '../utils/gstRates';
+import {
+  getStarterCatalogForCategory,
+  getStarterBillsAndLeakageForCategory,
+  isAllStarterCatalog,
+  isKiranaStarterLeak,
+  isKiranaUdhaarLeak,
+  filterOutKiranaSeedUdhaar,
+  isSeedDemoBills
+} from '../utils/categoryCatalogs';
+import { signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
+import { firebaseAuth, googleAuthProvider } from '../config/firebase';
 
 export interface VendorPurchaseInput {
   vendorName: string;
@@ -56,6 +90,18 @@ export interface BillCheckoutOptions {
   supplyType?: 'intra' | 'inter';
   isDelivery?: boolean;
   deliveryAddress?: string;
+  idempotencyKey?: string;
+  upiPaymentStatus?: UpiVerificationStatus;
+  transactionType?: BillTransactionType;
+}
+
+export interface AddBillItemMeta {
+  spokenPhrase?: string;
+  matchConfidence?: number;
+  matchedByAlias?: boolean;
+  matchedByTag?: boolean;
+  ambiguityPair?: [number, number];
+  skipStockCheck?: boolean;
 }
 
 export interface CashBankInput {
@@ -69,11 +115,17 @@ export interface CashBankInput {
 }
 
 interface StoreContextType {
-  // Auth, Packages & Onboarding
+  // Auth, Multi-Account, Packages & Onboarding
   authUser: AuthUser | null;
+  savedAccounts: SavedAccountProfile[];
   signIn: (phoneOrEmail: string, name?: string) => void;
+  signInWithGoogle: () => Promise<void>;
   signUp: (name: string, phone: string, email?: string) => void;
   signOut: () => void;
+  requestSignOut: () => void;
+  switchAccount: (accountKey: string) => void;
+  removeSavedAccount: (accountKey: string) => void;
+  openAddAccountLogin: () => void;
   selectPlan: (plan: PlanId, cycle: 'monthly' | 'yearly') => void;
   completeOnboarding: (profile: Partial<StoreSettings>) => void;
 
@@ -84,6 +136,10 @@ interface StoreContextType {
   setPackagesOpen: (open: boolean) => void;
   isShopCardOpen: boolean;
   setShopCardOpen: (open: boolean) => void;
+  isAccountSwitcherOpen: boolean;
+  setAccountSwitcherOpen: (open: boolean) => void;
+  isSignOutReminderOpen: boolean;
+  setSignOutReminderOpen: (open: boolean) => void;
 
   // Locale, Translations, Theme & Settings
   locale: Locale;
@@ -98,13 +154,22 @@ interface StoreContextType {
 
   syncStatus: SyncStatus;
   syncErrorMessage: string | null;
+  liveConnectedDevices: number;
   triggerManualSync: () => Promise<void>;
+  storageEngine: 'IndexedDB' | 'LocalStorage';
+  storageReady: boolean;
+
+  // Merchant Vocabulary Aliases (normalizedSpokenPhrase -> skuId)
+  merchantVocabAliases: Record<string, string>;
+  saveMerchantVocabAlias: (spokenPhrase: string, productId: string) => void;
+  removeMerchantVocabAlias: (spokenPhrase: string) => void;
 
   // Catalog State
   catalog: Product[];
   createOrUpdateProduct: (product: Partial<Product>, options?: { gstInclusiveBuy?: boolean }) => Product;
   deleteProduct: (productId: string) => void;
   bulkUpdateCatalog: (items: Product[]) => void;
+  switchCatalogToCategory: (category: ShopCategory, mode?: 'replace' | 'merge') => void;
   adjustStockStepper: (productId: string, delta: number) => void;
   applyRestock: (productName: string, qty: number, totalCost?: number, options?: RestockOptions) => RestockResult;
   deductStock: (productName: string, qty: number, isDamage?: boolean) => { success: boolean; message: string };
@@ -112,9 +177,20 @@ interface StoreContextType {
 
   // Active Bill State
   activeBillItems: BillItem[];
-  addItemToBill: (product: Product, qty?: number) => { success: boolean; message?: string };
-  addCustomItemToBill: (name: string, price: number, qty?: number, gstRate?: number, unit?: string, barcode?: string) => Product;
-  updateBillItemQty: (productId: string, qty: number) => { success: boolean; message?: string };
+  addItemToBill: (product: Product, qty?: number, meta?: AddBillItemMeta) => { success: boolean; message?: string };
+  addCustomItemToBill: (
+    name: string,
+    price: number,
+    qty?: number,
+    gstRate?: number,
+    unit?: string,
+    barcode?: string,
+    brand?: string,
+    tagId?: string
+  ) => Product;
+  updateBillItemQty: (productId: string, qty: number, options?: { skipStockCheck?: boolean }) => { success: boolean; message?: string };
+  swapBillItemSku: (oldProductId: string, newProduct: Product, spokenPhraseOverride?: string) => void;
+  resolveBillItemFlag: (productId: string, overrideQty?: number) => void;
   removeBillItem: (productId: string) => void;
   clearActiveBill: () => void;
   billSubtotal: number;
@@ -123,12 +199,14 @@ interface StoreContextType {
   totalCostSnapshot: number;
   checkoutBill: (paymentMode?: BillPaymentMode, customerName?: string, customerPhone?: string, options?: BillCheckoutOptions) => Bill | null;
 
-  // Vault Bills & 3-Year Retention
+  // Vault Bills & 3-Year Retention + Backup/Restore
   bills: Bill[];
   expiringSoonBills: Bill[];
   lastCompletedBill: Bill | null;
   setLastCompletedBill: (bill: Bill | null) => void;
   resetAllData: () => void;
+  exportFullBackup: () => ShopBackupPayload;
+  importFullBackup: (rawJson: string) => Promise<{ success: boolean; message: string }>;
 
   // Customer Udhaar (Selling / Lena Hai)
   udhaarKhata: UdhaarEntry[];
@@ -203,11 +281,66 @@ const STORAGE_KEY_LEAKAGE         = 'vanivyapar_leakage_v1';
 const STORAGE_KEY_STOCK_PURCHASES = 'vanivyapar_stock_purchases_v1';
 const STORAGE_KEY_WALLET_BALANCE  = 'vanivyapar_wallet_balance_v1';
 const STORAGE_KEY_WALLET_TXNS     = 'vanivyapar_wallet_txns_v1';
+const STORAGE_KEY_PENDING_DELTAS  = 'vanivyapar_pending_deltas_v1';
+const STORAGE_KEY_SAVED_ACCOUNTS  = 'vanivyapar_saved_accounts_v1';
+const STORAGE_KEY_ALIASES         = 'vanivyapar_merchant_aliases_v1';
+
+const ALL_PERSISTED_KEYS = [
+  STORAGE_KEY_AUTH,
+  STORAGE_KEY_CATALOG,
+  STORAGE_KEY_DELETED,
+  STORAGE_KEY_BILLS,
+  STORAGE_KEY_LANG,
+  STORAGE_KEY_SETTINGS,
+  STORAGE_KEY_UDHAAR,
+  STORAGE_KEY_VENDORS,
+  STORAGE_KEY_CASHBANK,
+  STORAGE_KEY_LEAKAGE,
+  STORAGE_KEY_STOCK_PURCHASES,
+  STORAGE_KEY_WALLET_BALANCE,
+  STORAGE_KEY_WALLET_TXNS,
+  STORAGE_KEY_SAVED_ACCOUNTS,
+  STORAGE_KEY_ALIASES
+];
+
+function deriveAccountKey(user: Pick<AuthUser, 'id' | 'phone' | 'email'>): string {
+  if (user.email && user.email.trim()) return `email:${user.email.trim().toLowerCase()}`;
+  if (user.phone && user.phone.trim()) return `phone:${user.phone.trim()}`;
+  return `id:${user.id}`;
+}
+
+interface PendingStockDelta {
+  id: string;
+  productId: string;
+  delta: number;
+  createdAt: string;
+}
+
+function loadPendingDeltas(): PendingStockDelta[] {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_PENDING_DELTAS);
+    if (saved) return JSON.parse(saved);
+  } catch {}
+  return [];
+}
+
+function getOrCreateDeviceClientId(): string {
+  try {
+    const existing = sessionStorage.getItem('vanivyapar_device_client_id');
+    if (existing) return existing;
+    const generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    sessionStorage.setItem('vanivyapar_device_client_id', generated);
+    return generated;
+  } catch {
+    return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+}
 
 const DEFAULT_SETTINGS: StoreSettings = {
   storeName: 'My VaniVyapar Store',
   ownerName: '',
   shopCategory: 'Kirana & Grocery',
+  shopSyncId: 'default-shop',
   gstNumber: '',
   gstEnabled: true,
   gstRate: 5,
@@ -229,7 +362,8 @@ const DEFAULT_SETTINGS: StoreSettings = {
   planBillingCycle: 'monthly',
   secondaryLocale: 'hi-IN',
   theme: 'light',
-  locale: 'en-IN'
+  locale: 'en-IN',
+  useSarvamNeuralTts: false
 };
 
 const DEFAULT_BARCODE_BY_ID: Record<string, string> = {
@@ -239,12 +373,41 @@ const DEFAULT_BARCODE_BY_ID: Record<string, string> = {
   prod_4: '8901058851229'
 };
 
+const DEFAULT_BRAND_BY_ID: Record<string, string> = {
+  prod_1: 'Balaji',
+  prod_2: 'Parle',
+  prod_3: 'Amul',
+  prod_4: 'Nestle'
+};
+
+const DEFAULT_TAG_BY_ID: Record<string, string> = {
+  prod_1: 'BLJ1',
+  prod_2: 'PRL1',
+  prod_3: 'AML1',
+  prod_4: 'MAG1'
+};
+
 function enrichCatalogDefaults(products: Product[]): Product[] {
-  return analyzeCatalogGst(products).map(p => ({
-    ...p,
-    name: p.name ? formatProductName(p.name) : p.name,
-    barcode: p.barcode || DEFAULT_BARCODE_BY_ID[p.id]
-  }));
+  const analyzed = analyzeCatalogGst(products);
+  const enriched: Product[] = [];
+  for (const p of analyzed) {
+    const formattedName = p.name ? formatProductName(p.name) : p.name;
+    const resolvedBrand = p.brand !== undefined ? p.brand : DEFAULT_BRAND_BY_ID[p.id];
+    const existingTag = p.tagId ? formatTagId(p.tagId) : '';
+    const candidateTag = existingTag || DEFAULT_TAG_BY_ID[p.id] || '';
+    const conflict = candidateTag ? findTagConflict(candidateTag, enriched, p.id) : undefined;
+    const resolvedTag = (!candidateTag || conflict)
+      ? generateUniqueTagId(formattedName || 'Item', resolvedBrand, enriched, p.id)
+      : candidateTag;
+    enriched.push({
+      ...p,
+      name: formattedName,
+      brand: resolvedBrand || undefined,
+      tagId: resolvedTag,
+      barcode: p.barcode || DEFAULT_BARCODE_BY_ID[p.id]
+    });
+  }
+  return enriched;
 }
 
 function relativeDayIso(daysAgo: number, hour: number, minute: number): string {
@@ -258,6 +421,8 @@ const DEFAULT_CATALOG: Product[] = [
   {
     id: 'prod_1',
     name: 'Balaji Masala Wafers',
+    brand: 'Balaji',
+    tagId: 'BLJ1',
     aliases: ['balaji masala', 'masala wafers', 'balaji wafer', 'balaji wafers', 'masala wafer'],
     buyingPrice: 8.0,
     sellingPrice: 10.0,
@@ -273,6 +438,8 @@ const DEFAULT_CATALOG: Product[] = [
   {
     id: 'prod_2',
     name: 'Parle-G Gold Biscuit',
+    brand: 'Parle',
+    tagId: 'PRL1',
     aliases: ['parle g', 'parle', 'parle biscuit', 'parle-g', 'gold biscuit'],
     buyingPrice: 4.0,
     sellingPrice: 5.0,
@@ -288,6 +455,8 @@ const DEFAULT_CATALOG: Product[] = [
   {
     id: 'prod_3',
     name: 'Amul Taaza Milk 500ml',
+    brand: 'Amul',
+    tagId: 'AML1',
     aliases: ['amul milk', 'milk', 'amul taaza', 'taaza milk', 'amul doodh', 'doodh'],
     buyingPrice: 25.0,
     sellingPrice: 28.0,
@@ -303,6 +472,8 @@ const DEFAULT_CATALOG: Product[] = [
   {
     id: 'prod_4',
     name: 'Maggi 2-Minute Noodles',
+    brand: 'Nestle',
+    tagId: 'MAG1',
     aliases: ['maggi', 'noodles', 'maggie', 'maggi noodles'],
     buyingPrice: 11.5,
     sellingPrice: 14.0,
@@ -555,9 +726,32 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     return [];
   });
 
+  const [merchantVocabAliases, setMerchantVocabAliases] = useState<Record<string, string>>(() => {
+    try {
+      const s = localStorage.getItem(STORAGE_KEY_ALIASES);
+      if (s) return JSON.parse(s);
+    } catch {}
+    return {};
+  });
+
+  const [storageEngine, setStorageEngine] = useState<'IndexedDB' | 'LocalStorage'>('IndexedDB');
+  const [storageReady, setStorageReady] = useState<boolean>(false);
+
   const [isSettingsOpen, setSettingsOpen] = useState(false);
   const [isPackagesOpen, setPackagesOpen] = useState(false);
   const [isShopCardOpen, setShopCardOpen] = useState(false);
+  const [isAccountSwitcherOpen, setAccountSwitcherOpen] = useState(false);
+  const [isSignOutReminderOpen, setSignOutReminderOpen] = useState(false);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountProfile[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_SAVED_ACCOUNTS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced');
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [activeBillItems, setActiveBillItems] = useState<BillItem[]>([]);
@@ -576,6 +770,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     stockPurchases,
     walletBalance,
     walletTransactions,
+    merchantVocabAliases,
     settings
   });
   stateRef.current = {
@@ -589,10 +784,51 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     stockPurchases,
     walletBalance,
     walletTransactions,
+    merchantVocabAliases,
     settings
   };
 
   const mutationVersionRef = useRef(0);
+  const processedIdempotencyKeysRef = useRef<Set<string>>(
+    new Set(bills.map(b => b.idempotencyKey).filter((k): k is string => Boolean(k)))
+  );
+  const deviceClientIdRef = useRef<string>(getOrCreateDeviceClientId());
+  const [liveConnectedDevices, setLiveConnectedDevices] = useState<number>(1);
+  const pendingStockDeltasRef = useRef<PendingStockDelta[]>(loadPendingDeltas());
+  const explicitStockOverrideIdsRef = useRef<Set<string>>(new Set());
+
+  const persistPendingDeltas = useCallback(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_PENDING_DELTAS, JSON.stringify(pendingStockDeltasRef.current));
+    } catch {}
+  }, []);
+
+  const enqueueStockDelta = useCallback((productId: string, delta: number) => {
+    if (!productId || !Number.isFinite(delta) || delta === 0) return;
+    pendingStockDeltasRef.current.push({
+      id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      productId,
+      delta: Math.round(delta * 1000) / 1000,
+      createdAt: new Date().toISOString()
+    });
+    persistPendingDeltas();
+  }, [persistPendingDeltas]);
+
+  const applyPendingDeltasOverlay = useCallback((serverCatalog: Product[]): Product[] => {
+    if (!pendingStockDeltasRef.current.length) return serverCatalog;
+    const deltaByProduct = new Map<string, number>();
+    pendingStockDeltasRef.current.forEach(op => {
+      deltaByProduct.set(op.productId, (deltaByProduct.get(op.productId) || 0) + op.delta);
+    });
+    return serverCatalog.map(item => {
+      const extra = deltaByProduct.get(item.id);
+      if (!extra) return item;
+      return {
+        ...item,
+        stock: Math.max(0, Math.round((item.stock + extra) * 1000) / 1000)
+      };
+    });
+  }, []);
 
   const language: Language = settings.locale.startsWith('hi') ? 'hi' : 'en';
   const locale = settings.locale;
@@ -609,24 +845,222 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     applyCategoryPalette(settings.shopCategory);
   }, [settings.shopCategory]);
 
-  // Persist to localStorage
+  // One-time automatic migration & hydration from IndexedDB on boot
   useEffect(() => {
+    let active = true;
+    const startVersion = mutationVersionRef.current;
+    migrateAndHydrateFromIndexedDb(ALL_PERSISTED_KEYS)
+      .then(({ data, engine }) => {
+        if (!active) return;
+        setStorageEngine(engine);
+        setStorageReady(true);
+        if (mutationVersionRef.current !== startVersion) return;
+
+        if (data[STORAGE_KEY_AUTH]) setAuthUser(data[STORAGE_KEY_AUTH] as AuthUser);
+        if (Array.isArray(data[STORAGE_KEY_CATALOG])) {
+          setCatalog(enrichCatalogDefaults(data[STORAGE_KEY_CATALOG] as Product[]));
+        }
+        if (Array.isArray(data[STORAGE_KEY_DELETED])) {
+          setDeletedProductIds(data[STORAGE_KEY_DELETED] as string[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_BILLS])) {
+          const threeYearsAgo = Date.now() - 3 * 365 * 24 * 60 * 60 * 1000;
+          const validBills = (data[STORAGE_KEY_BILLS] as Bill[]).filter(
+            b => new Date(b.createdAt).getTime() >= threeYearsAgo
+          );
+          setBills(validBills);
+          validBills.forEach(b => {
+            if (b.idempotencyKey) processedIdempotencyKeysRef.current.add(b.idempotencyKey);
+          });
+        }
+        if (data[STORAGE_KEY_SETTINGS] && typeof data[STORAGE_KEY_SETTINGS] === 'object') {
+          setSettings({ ...DEFAULT_SETTINGS, ...(data[STORAGE_KEY_SETTINGS] as Partial<StoreSettings>) });
+        }
+        if (Array.isArray(data[STORAGE_KEY_UDHAAR])) {
+          setUdhaarKhata(data[STORAGE_KEY_UDHAAR] as UdhaarEntry[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_VENDORS])) {
+          setVendorKhata(data[STORAGE_KEY_VENDORS] as VendorEntry[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_CASHBANK])) {
+          setCashBankTransactions(data[STORAGE_KEY_CASHBANK] as CashBankTransaction[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_LEAKAGE])) {
+          setStockLeakage(data[STORAGE_KEY_LEAKAGE] as StockLeakageRecord[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_STOCK_PURCHASES])) {
+          setStockPurchases(data[STORAGE_KEY_STOCK_PURCHASES] as StockPurchaseRecord[]);
+        }
+        if (data[STORAGE_KEY_WALLET_BALANCE] !== undefined) {
+          const bal = Number(data[STORAGE_KEY_WALLET_BALANCE]);
+          if (Number.isFinite(bal) && bal >= 0) setWalletBalance(bal);
+        }
+        if (Array.isArray(data[STORAGE_KEY_WALLET_TXNS])) {
+          setWalletTransactions(data[STORAGE_KEY_WALLET_TXNS] as WalletTransaction[]);
+        }
+        if (Array.isArray(data[STORAGE_KEY_SAVED_ACCOUNTS])) {
+          setSavedAccounts(data[STORAGE_KEY_SAVED_ACCOUNTS] as SavedAccountProfile[]);
+        }
+        if (data[STORAGE_KEY_ALIASES] && typeof data[STORAGE_KEY_ALIASES] === 'object') {
+          setMerchantVocabAliases(data[STORAGE_KEY_ALIASES] as Record<string, string>);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setStorageEngine('LocalStorage');
+          setStorageReady(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist to IndexedDB (primary, >5MB safe) + LocalStorage compatibility mirror
+  useEffect(() => {
+    if (!storageReady) return;
+    if (authUser) idbSet(STORAGE_KEY_AUTH, authUser);
+    else idbRemove(STORAGE_KEY_AUTH);
     try {
       if (authUser) localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(authUser));
       else localStorage.removeItem(STORAGE_KEY_AUTH);
     } catch {}
-  }, [authUser]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(catalog)); } catch {} }, [catalog]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_DELETED, JSON.stringify(deletedProductIds)); } catch {} }, [deletedProductIds]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_BILLS, JSON.stringify(bills)); } catch {} }, [bills]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings)); } catch {} }, [settings]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_UDHAAR, JSON.stringify(udhaarKhata)); } catch {} }, [udhaarKhata]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_VENDORS, JSON.stringify(vendorKhata)); } catch {} }, [vendorKhata]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_CASHBANK, JSON.stringify(cashBankTransactions)); } catch {} }, [cashBankTransactions]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_LEAKAGE, JSON.stringify(stockLeakage)); } catch {} }, [stockLeakage]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_STOCK_PURCHASES, JSON.stringify(stockPurchases)); } catch {} }, [stockPurchases]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_WALLET_BALANCE, String(walletBalance)); } catch {} }, [walletBalance]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_WALLET_TXNS, JSON.stringify(walletTransactions)); } catch {} }, [walletTransactions]);
+  }, [authUser, storageReady]);
+
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_CATALOG, catalog);
+    try { localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(catalog)); } catch {}
+  }, [catalog, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_DELETED, deletedProductIds);
+    try { localStorage.setItem(STORAGE_KEY_DELETED, JSON.stringify(deletedProductIds)); } catch {}
+  }, [deletedProductIds, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_BILLS, bills);
+    try { localStorage.setItem(STORAGE_KEY_BILLS, JSON.stringify(bills)); } catch {}
+  }, [bills, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_SETTINGS, settings);
+    try { localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings)); } catch {}
+  }, [settings, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_UDHAAR, udhaarKhata);
+    try { localStorage.setItem(STORAGE_KEY_UDHAAR, JSON.stringify(udhaarKhata)); } catch {}
+  }, [udhaarKhata, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_VENDORS, vendorKhata);
+    try { localStorage.setItem(STORAGE_KEY_VENDORS, JSON.stringify(vendorKhata)); } catch {}
+  }, [vendorKhata, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_CASHBANK, cashBankTransactions);
+    try { localStorage.setItem(STORAGE_KEY_CASHBANK, JSON.stringify(cashBankTransactions)); } catch {}
+  }, [cashBankTransactions, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_LEAKAGE, stockLeakage);
+    try { localStorage.setItem(STORAGE_KEY_LEAKAGE, JSON.stringify(stockLeakage)); } catch {}
+  }, [stockLeakage, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_STOCK_PURCHASES, stockPurchases);
+    try { localStorage.setItem(STORAGE_KEY_STOCK_PURCHASES, JSON.stringify(stockPurchases)); } catch {}
+  }, [stockPurchases, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_WALLET_BALANCE, walletBalance);
+    try { localStorage.setItem(STORAGE_KEY_WALLET_BALANCE, String(walletBalance)); } catch {}
+  }, [walletBalance, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_WALLET_TXNS, walletTransactions);
+    try { localStorage.setItem(STORAGE_KEY_WALLET_TXNS, JSON.stringify(walletTransactions)); } catch {}
+  }, [walletTransactions, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_SAVED_ACCOUNTS, savedAccounts);
+    try { localStorage.setItem(STORAGE_KEY_SAVED_ACCOUNTS, JSON.stringify(savedAccounts)); } catch {}
+  }, [savedAccounts, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    idbSet(STORAGE_KEY_ALIASES, merchantVocabAliases);
+    try { localStorage.setItem(STORAGE_KEY_ALIASES, JSON.stringify(merchantVocabAliases)); } catch {}
+  }, [merchantVocabAliases, storageReady]);
+
+  // Keep active signed-in account's snapshot up to date inside savedAccounts
+  useEffect(() => {
+    if (!authUser) return;
+    const key = deriveAccountKey(authUser);
+    const snap: AccountStoreSnapshot = {
+      settings,
+      catalog,
+      deletedProductIds,
+      bills,
+      udhaarKhata,
+      vendorKhata,
+      cashBankTransactions,
+      stockLeakage,
+      stockPurchases,
+      walletBalance,
+      walletTransactions,
+      merchantVocabAliases
+    };
+    setSavedAccounts(prev => {
+      const idx = prev.findIndex(a => a.accountKey === key);
+      const nextEntry: SavedAccountProfile = {
+        accountKey: key,
+        authUser,
+        storeName: settings.storeName || authUser.name || 'My Shop',
+        shopCategory: settings.shopCategory,
+        shopSyncId: settings.shopSyncId || 'default-shop',
+        lastUsedAt: new Date().toISOString(),
+        snapshot: snap
+      };
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = nextEntry;
+        return next;
+      }
+      return [nextEntry, ...prev];
+    });
+  }, [
+    authUser,
+    settings,
+    catalog,
+    deletedProductIds,
+    bills,
+    udhaarKhata,
+    vendorKhata,
+    cashBankTransactions,
+    stockLeakage,
+    stockPurchases,
+    walletBalance,
+    walletTransactions,
+    merchantVocabAliases
+  ]);
+
+  // ----- Merchant Vocabulary Aliases -----
+  const saveMerchantVocabAlias = useCallback((spokenPhrase: string, productId: string) => {
+    const norm = normalizeText(spokenPhrase);
+    if (!norm || !productId) return;
+    setMerchantVocabAliases(prev => ({ ...prev, [norm]: productId }));
+  }, []);
+
+  const removeMerchantVocabAlias = useCallback((spokenPhrase: string) => {
+    const norm = normalizeText(spokenPhrase);
+    if (!norm) return;
+    setMerchantVocabAliases(prev => {
+      const next = { ...prev };
+      delete next[norm];
+      return next;
+    });
+  }, []);
 
   // ----- Toasts -----
   const addToast = useCallback((message: string, type: 'success' | 'info' | 'warning' | 'error' = 'info', title?: string) => {
@@ -639,9 +1073,25 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   }, []);
 
   // ----- Cloud Sync (reads fresh stateRef, aborts overwrite if newer mutation occurred mid-flight) -----
-  const syncPayloadNow = useCallback(async (explicitPayload?: Partial<typeof stateRef.current>) => {
+  const syncPayloadNow = useCallback(async (explicitPayload?: Partial<typeof stateRef.current> & {
+    replaceCatalog?: boolean;
+    replaceBills?: boolean;
+    replaceUdhaarKhata?: boolean;
+    replaceStockLeakage?: boolean;
+    shopIdOverride?: string;
+  }) => {
     const startVersion = mutationVersionRef.current;
-    const payload = { ...stateRef.current, ...explicitPayload };
+    const activeShopId = explicitPayload?.shopIdOverride || stateRef.current.settings.shopSyncId || 'default-shop';
+    const pendingDeltasSnapshot = [...pendingStockDeltasRef.current];
+    const overrideIds = Array.from(explicitStockOverrideIdsRef.current);
+    const payload = {
+      ...stateRef.current,
+      ...explicitPayload,
+      shopId: activeShopId,
+      clientId: deviceClientIdRef.current,
+      stockDeltas: pendingDeltasSnapshot,
+      stockOverrideIds: overrideIds
+    };
     setSyncStatus('syncing');
     setSyncErrorMessage(null);
     try {
@@ -653,15 +1103,46 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       if (!res.ok) throw new Error(`Sync server responded with ${res.status}`);
       const data = await res.json();
 
+      // Acknowledge synced atomic deltas & overrides so they never double-apply
+      if (Array.isArray(data.ackDeltaIds) && data.ackDeltaIds.length > 0) {
+        const ackSet = new Set<string>(data.ackDeltaIds);
+        pendingStockDeltasRef.current = pendingStockDeltasRef.current.filter(op => !ackSet.has(op.id));
+        persistPendingDeltas();
+      } else if (explicitPayload?.replaceCatalog) {
+        pendingStockDeltasRef.current = [];
+        persistPendingDeltas();
+      }
+      if (overrideIds.length > 0) {
+        overrideIds.forEach(id => explicitStockOverrideIdsRef.current.delete(id));
+      }
+      if (typeof data.activeDevices === 'number') {
+        setLiveConnectedDevices(Math.max(1, data.activeDevices));
+      }
+
       // Only apply server merge if no newer local mutation happened during the fetch
       if (mutationVersionRef.current === startVersion) {
-        if (Array.isArray(data.catalog)) setCatalog(enrichCatalogDefaults(data.catalog));
-        if (Array.isArray(data.bills)) setBills(data.bills);
+        const activeCat = stateRef.current.settings.shopCategory;
+        if (Array.isArray(data.catalog)) {
+          const enrichedServerCatalog = enrichCatalogDefaults(data.catalog);
+          // Prevent legacy Kirana store.json items from overwriting a non-Kirana store
+          if (!isKiranaStarterLeak(enrichedServerCatalog, activeCat)) {
+            setCatalog(applyPendingDeltasOverlay(enrichedServerCatalog));
+          }
+        }
+        if (Array.isArray(data.bills)) {
+          if (activeCat === 'Kirana & Grocery' || !isSeedDemoBills(data.bills) || isSeedDemoBills(stateRef.current.bills) === false) {
+            setBills(data.bills);
+          }
+        }
         if (Array.isArray(data.deletedProductIds)) setDeletedProductIds(data.deletedProductIds);
-        if (Array.isArray(data.udhaarKhata)) setUdhaarKhata(data.udhaarKhata);
+        if (Array.isArray(data.udhaarKhata)) {
+          setUdhaarKhata(filterOutKiranaSeedUdhaar(data.udhaarKhata, activeCat));
+        }
         if (Array.isArray(data.vendorKhata)) setVendorKhata(data.vendorKhata);
         if (Array.isArray(data.cashBankTransactions)) setCashBankTransactions(data.cashBankTransactions);
-        if (Array.isArray(data.stockLeakage)) setStockLeakage(data.stockLeakage);
+        if (Array.isArray(data.stockLeakage) && activeCat === 'Kirana & Grocery') {
+          setStockLeakage(data.stockLeakage);
+        }
         if (Array.isArray(data.stockPurchases)) setStockPurchases(data.stockPurchases);
         if (typeof data.walletBalance === 'number') setWalletBalance(data.walletBalance);
         if (Array.isArray(data.walletTransactions)) setWalletTransactions(data.walletTransactions);
@@ -671,17 +1152,83 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       setSyncStatus('offline');
       setSyncErrorMessage(err.message || 'Offline mode active');
     }
-  }, []);
+  }, [applyPendingDeltasOverlay, persistPendingDeltas]);
 
   const triggerManualSync = useCallback(async () => {
     await syncPayloadNow();
   }, [syncPayloadNow]);
 
+  // Real-time Server-Sent Events (SSE) stream per Shop Sync ID + backup polling
   useEffect(() => {
-    syncPayloadNow();
+    const activeShopId = settings.shopSyncId || 'default-shop';
+    syncPayloadNow({ shopIdOverride: activeShopId });
+
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      const url = `/api/events?shopId=${encodeURIComponent(activeShopId)}&clientId=${encodeURIComponent(deviceClientIdRef.current)}`;
+      es = new EventSource(url);
+
+      es.addEventListener('connected', (evt: MessageEvent) => {
+        try {
+          const payload = JSON.parse(evt.data);
+          if (typeof payload.activeDevices === 'number') {
+            setLiveConnectedDevices(Math.max(1, payload.activeDevices));
+          }
+          setSyncStatus('synced');
+        } catch {}
+      });
+
+      es.addEventListener('devices', (evt: MessageEvent) => {
+        try {
+          const payload = JSON.parse(evt.data);
+          if (typeof payload.activeDevices === 'number') {
+            setLiveConnectedDevices(Math.max(1, payload.activeDevices));
+          }
+        } catch {}
+      });
+
+      es.addEventListener('sync', (evt: MessageEvent) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.originClientId && data.originClientId === deviceClientIdRef.current) return;
+          if (typeof data.activeDevices === 'number') {
+            setLiveConnectedDevices(Math.max(1, data.activeDevices));
+          }
+          const activeCat = stateRef.current.settings.shopCategory;
+          if (Array.isArray(data.catalog)) {
+            const enriched = enrichCatalogDefaults(data.catalog);
+            if (!isKiranaStarterLeak(enriched, activeCat)) {
+              setCatalog(applyPendingDeltasOverlay(enriched));
+            }
+          }
+          if (Array.isArray(data.bills)) {
+            if (activeCat === 'Kirana & Grocery' || !isSeedDemoBills(data.bills) || isSeedDemoBills(stateRef.current.bills) === false) {
+              setBills(data.bills);
+            }
+          }
+          if (Array.isArray(data.deletedProductIds)) setDeletedProductIds(data.deletedProductIds);
+          if (Array.isArray(data.udhaarKhata)) {
+            setUdhaarKhata(filterOutKiranaSeedUdhaar(data.udhaarKhata, activeCat));
+          }
+          if (Array.isArray(data.vendorKhata)) setVendorKhata(data.vendorKhata);
+          if (Array.isArray(data.cashBankTransactions)) setCashBankTransactions(data.cashBankTransactions);
+          if (Array.isArray(data.stockLeakage) && (activeCat === 'Kirana & Grocery' || !isSeedDemoBills(data.bills || []))) {
+            setStockLeakage(data.stockLeakage);
+          }
+          if (Array.isArray(data.stockPurchases)) setStockPurchases(data.stockPurchases);
+          if (typeof data.walletBalance === 'number') setWalletBalance(data.walletBalance);
+          if (Array.isArray(data.walletTransactions)) setWalletTransactions(data.walletTransactions);
+          setSyncStatus('synced');
+        } catch {}
+      });
+    }
+
     const interval = setInterval(() => syncPayloadNow(), 20000);
-    return () => clearInterval(interval);
-  }, [syncPayloadNow]);
+    return () => {
+      if (es) es.close();
+      clearInterval(interval);
+    };
+  }, [settings.shopSyncId, syncPayloadNow, applyPendingDeltasOverlay]);
 
   // Helper to push state to backend right after React flushes
   const scheduleSyncAfterMutation = useCallback(() => {
@@ -691,22 +1238,146 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }, 120);
   }, [syncPayloadNow]);
 
-  // ----- Auth, Plan & Onboarding -----
+  // ----- Auth, Multi-Account, Plan & Onboarding -----
+  const saveActiveAccountNow = useCallback((overrideUser?: AuthUser | null): SavedAccountProfile[] => {
+    const targetUser = overrideUser !== undefined ? overrideUser : authUser;
+    if (!targetUser) return savedAccounts;
+    const key = deriveAccountKey(targetUser);
+    const snap: AccountStoreSnapshot = {
+      settings: stateRef.current.settings,
+      catalog: stateRef.current.catalog,
+      deletedProductIds: stateRef.current.deletedProductIds,
+      bills: stateRef.current.bills,
+      udhaarKhata: stateRef.current.udhaarKhata,
+      vendorKhata: stateRef.current.vendorKhata,
+      cashBankTransactions: stateRef.current.cashBankTransactions,
+      stockLeakage: stateRef.current.stockLeakage,
+      stockPurchases: stateRef.current.stockPurchases,
+      walletBalance: stateRef.current.walletBalance,
+      walletTransactions: stateRef.current.walletTransactions,
+      merchantVocabAliases: stateRef.current.merchantVocabAliases
+    };
+    const nextEntry: SavedAccountProfile = {
+      accountKey: key,
+      authUser: targetUser,
+      storeName: snap.settings.storeName || targetUser.name || 'My Shop',
+      shopCategory: snap.settings.shopCategory,
+      shopSyncId: snap.settings.shopSyncId || 'default-shop',
+      lastUsedAt: new Date().toISOString(),
+      snapshot: snap
+    };
+    const nextList = savedAccounts.some(a => a.accountKey === key)
+      ? savedAccounts.map(a => (a.accountKey === key ? nextEntry : a))
+      : [nextEntry, ...savedAccounts];
+    setSavedAccounts(nextList);
+    try { localStorage.setItem(STORAGE_KEY_SAVED_ACCOUNTS, JSON.stringify(nextList)); } catch {}
+    return nextList;
+  }, [authUser, savedAccounts]);
+
+  const applySnapshotToState = useCallback((snap: AccountStoreSnapshot) => {
+    mutationVersionRef.current += 1;
+    pendingStockDeltasRef.current = [];
+    persistPendingDeltas();
+    setCatalog(enrichCatalogDefaults(snap.catalog));
+    setDeletedProductIds(snap.deletedProductIds || []);
+    setBills(snap.bills || []);
+    setSettings(snap.settings);
+    setUdhaarKhata(snap.udhaarKhata || []);
+    setVendorKhata(snap.vendorKhata || []);
+    setCashBankTransactions(snap.cashBankTransactions || []);
+    setStockLeakage(snap.stockLeakage || []);
+    setStockPurchases(snap.stockPurchases || []);
+    setWalletBalance(snap.walletBalance || 0);
+    setWalletTransactions(snap.walletTransactions || []);
+    setMerchantVocabAliases(snap.merchantVocabAliases || {});
+    setActiveBillItems([]);
+    setLastCompletedBill(null);
+    stateRef.current = {
+      ...stateRef.current,
+      catalog: snap.catalog,
+      deletedProductIds: snap.deletedProductIds || [],
+      bills: snap.bills || [],
+      settings: snap.settings,
+      udhaarKhata: snap.udhaarKhata || [],
+      vendorKhata: snap.vendorKhata || [],
+      cashBankTransactions: snap.cashBankTransactions || [],
+      stockLeakage: snap.stockLeakage || [],
+      stockPurchases: snap.stockPurchases || [],
+      walletBalance: snap.walletBalance || 0,
+      walletTransactions: snap.walletTransactions || [],
+      merchantVocabAliases: snap.merchantVocabAliases || {}
+    };
+  }, [persistPendingDeltas]);
+
+  const activateOrCreateAccount = useCallback((candidateUser: AuthUser, isNewSignup: boolean, toastText: string, toastTitle: string) => {
+    const listAfterSave = saveActiveAccountNow();
+    const key = deriveAccountKey(candidateUser);
+    const existing = listAfterSave.find(
+      a =>
+        a.accountKey === key ||
+        (candidateUser.email && a.authUser.email?.toLowerCase() === candidateUser.email.toLowerCase()) ||
+        (candidateUser.phone && a.authUser.phone === candidateUser.phone)
+    );
+
+    if (existing && !isNewSignup) {
+      setAuthUser(existing.authUser);
+      applySnapshotToState(existing.snapshot);
+      addToast(`Switched to ${existing.storeName} (${existing.shopCategory})`, 'success', toastTitle);
+      return;
+    }
+
+    // Creating / signing into a brand-new 2nd+ account: isolate its shop snapshot & sync channel!
+    if (listAfterSave.length > 0 && (!existing || isNewSignup)) {
+      const freshShopSyncId = `shop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const freshSettings: StoreSettings = {
+        ...DEFAULT_SETTINGS,
+        ownerName: candidateUser.name,
+        phone: candidateUser.phone,
+        shopSyncId: freshShopSyncId,
+        planSelected: false,
+        onboardingCompleted: false
+      };
+      const freshSnap: AccountStoreSnapshot = {
+        settings: freshSettings,
+        catalog: DEFAULT_CATALOG,
+        deletedProductIds: [],
+        bills: DEFAULT_BILLS,
+        udhaarKhata: [],
+        vendorKhata: [],
+        cashBankTransactions: DEFAULT_CASHBANK,
+        stockLeakage: [],
+        stockPurchases: [],
+        walletBalance: 0,
+        walletTransactions: []
+      };
+      setAuthUser(candidateUser);
+      applySnapshotToState(freshSnap);
+      addToast(toastText, 'success', toastTitle);
+      return;
+    }
+
+    // First-ever login on clean state
+    setAuthUser(candidateUser);
+    setSettings(prev => ({
+      ...prev,
+      ownerName: candidateUser.name || prev.ownerName,
+      phone: candidateUser.phone || prev.phone,
+      ...(isNewSignup ? { planSelected: false, onboardingCompleted: false } : {})
+    }));
+    addToast(toastText, 'success', toastTitle);
+  }, [saveActiveAccountNow, applySnapshotToState, addToast]);
+
   const signIn = useCallback((phoneOrEmail: string, name?: string) => {
     const isEmail = phoneOrEmail.includes('@');
     const user: AuthUser = {
       id: `user_${Date.now()}`,
-      name: name?.trim() || settings.ownerName || 'Merchant',
-      phone: isEmail ? settings.phone : phoneOrEmail,
-      email: isEmail ? phoneOrEmail : undefined,
+      name: name?.trim() || (isEmail ? phoneOrEmail.split('@')[0] : settings.ownerName) || 'Merchant',
+      phone: isEmail ? '' : phoneOrEmail.trim(),
+      email: isEmail ? phoneOrEmail.trim() : undefined,
       createdAt: new Date().toISOString()
     };
-    setAuthUser(user);
-    if (!isEmail && phoneOrEmail && !settings.phone) {
-      setSettings(prev => ({ ...prev, phone: phoneOrEmail }));
-    }
-    addToast(`Welcome back${user.name ? `, ${user.name}` : ''}!`, 'success', 'Signed In');
-  }, [settings.ownerName, settings.phone, addToast]);
+    activateOrCreateAccount(user, false, `Welcome back${user.name ? `, ${user.name}` : ''}!`, 'Signed In');
+  }, [settings.ownerName, activateOrCreateAccount]);
 
   const signUp = useCallback((name: string, phone: string, email?: string) => {
     const user: AuthUser = {
@@ -716,23 +1387,70 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       email: email?.trim() || undefined,
       createdAt: new Date().toISOString()
     };
-    setAuthUser(user);
-    setSettings(prev => ({
-      ...prev,
-      ownerName: name.trim(),
-      phone: phone.trim(),
-      planSelected: false,
-      onboardingCompleted: false
-    }));
-    addToast(`Account created for ${name}! Choose a plan to begin.`, 'success', 'Welcome to VaniVyapar');
-  }, [addToast]);
+    activateOrCreateAccount(user, true, `Account created for ${name}! Choose a plan to begin.`, 'Welcome to VaniVyapar');
+  }, [activateOrCreateAccount]);
 
   const signOut = useCallback(() => {
+    saveActiveAccountNow();
     setAuthUser(null);
     setSettingsOpen(false);
     setPackagesOpen(false);
+    setAccountSwitcherOpen(false);
+    setSignOutReminderOpen(false);
+    firebaseSignOut(firebaseAuth).catch(() => {});
     addToast('Signed out safely. Your shop data remains saved.', 'info');
+  }, [addToast, saveActiveAccountNow]);
+
+  const requestSignOut = useCallback(() => {
+    const hasReceivable = stateRef.current.udhaarKhata.some(e => e.totalOutstanding > 0);
+    const hasPayable = stateRef.current.vendorKhata.some(v => v.totalPayable > 0);
+    if (hasReceivable || hasPayable) {
+      setSignOutReminderOpen(true);
+      return;
+    }
+    signOut();
+  }, [signOut]);
+
+  const switchAccount = useCallback((accountKey: string) => {
+    const listAfterSave = saveActiveAccountNow();
+    const target = listAfterSave.find(a => a.accountKey === accountKey);
+    if (!target) return;
+    setAuthUser(target.authUser);
+    applySnapshotToState(target.snapshot);
+    setSettingsOpen(false);
+    setAccountSwitcherOpen(false);
+    setSignOutReminderOpen(false);
+    addToast(`Switched to ${target.storeName} (${target.shopCategory})`, 'success', 'Account Changed');
+  }, [saveActiveAccountNow, applySnapshotToState, addToast]);
+
+  const removeSavedAccount = useCallback((accountKey: string) => {
+    setSavedAccounts(prev => prev.filter(a => a.accountKey !== accountKey));
+    addToast('Saved account removed from quick list', 'info');
   }, [addToast]);
+
+  const openAddAccountLogin = useCallback(() => {
+    saveActiveAccountNow();
+    setSettingsOpen(false);
+    setPackagesOpen(false);
+    setAccountSwitcherOpen(false);
+    setSignOutReminderOpen(false);
+    setAuthUser(null);
+    firebaseSignOut(firebaseAuth).catch(() => {});
+  }, [saveActiveAccountNow]);
+
+  const signInWithGoogle = useCallback(async () => {
+    const cred = await signInWithPopup(firebaseAuth, googleAuthProvider);
+    const fbUser = cred.user;
+    const displayName = fbUser.displayName?.trim() || 'Merchant';
+    const user: AuthUser = {
+      id: fbUser.uid,
+      name: displayName,
+      phone: fbUser.phoneNumber || '',
+      email: fbUser.email || undefined,
+      createdAt: new Date().toISOString()
+    };
+    activateOrCreateAccount(user, false, `Signed in with Google as ${displayName}`, 'Welcome to VaniVyapar');
+  }, [activateOrCreateAccount]);
 
   const selectPlan = useCallback((plan: PlanId, cycle: 'monthly' | 'yearly') => {
     setSettings(prev => ({
@@ -747,21 +1465,153 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     scheduleSyncAfterMutation();
   }, [addToast, scheduleSyncAfterMutation]);
 
+  const applyStarterCatalogForCategory = useCallback((
+    category: ShopCategory,
+    nextSettingsOverride?: StoreSettings
+  ) => {
+    const starterItems = getStarterCatalogForCategory(category).map(p => ({
+      ...p,
+      name: formatProductName(p.name),
+      lastUpdated: new Date().toISOString()
+    }));
+    const targetIds = new Set(starterItems.map(i => i.id));
+    const retiredIds = stateRef.current.catalog
+      .map(p => p.id)
+      .filter(id => !targetIds.has(id));
+    const nextDeleted = Array.from(
+      new Set([...stateRef.current.deletedProductIds.filter(id => !targetIds.has(id)), ...retiredIds])
+    );
+
+    const shouldSwapDemoBills = isSeedDemoBills(stateRef.current.bills);
+    const { bills: catBills, stockLeakage: catLeakage } = getStarterBillsAndLeakageForCategory(category);
+    const shouldCleanUdhaar = isKiranaUdhaarLeak(stateRef.current.udhaarKhata, category);
+    const cleanedUdhaar = shouldCleanUdhaar
+      ? filterOutKiranaSeedUdhaar(stateRef.current.udhaarKhata, category)
+      : stateRef.current.udhaarKhata;
+
+    mutationVersionRef.current += 1;
+    setCatalog(starterItems);
+    setActiveBillItems([]);
+    setDeletedProductIds(nextDeleted);
+    if (shouldSwapDemoBills) {
+      setBills(catBills);
+      setStockLeakage(catLeakage);
+    }
+    if (shouldCleanUdhaar) {
+      setUdhaarKhata(cleanedUdhaar);
+    }
+    setTimeout(() => {
+      syncPayloadNow({
+        ...(nextSettingsOverride ? { settings: nextSettingsOverride } : {}),
+        catalog: starterItems,
+        deletedProductIds: nextDeleted,
+        replaceCatalog: true,
+        ...(shouldCleanUdhaar
+          ? { udhaarKhata: cleanedUdhaar, replaceUdhaarKhata: true }
+          : {}),
+        ...(shouldSwapDemoBills
+          ? {
+              bills: catBills,
+              stockLeakage: catLeakage,
+              replaceBills: true,
+              replaceStockLeakage: true
+            }
+          : {})
+      });
+    }, 0);
+    return starterItems.length;
+  }, [syncPayloadNow]);
+
+  // Auto-heal if current store category is non-Kirana while Kirana seed items or Udhaar leaked in
+  useEffect(() => {
+    if (settings.shopCategory !== 'Kirana & Grocery' && isKiranaStarterLeak(catalog, settings.shopCategory)) {
+      applyStarterCatalogForCategory(settings.shopCategory);
+      return;
+    }
+    if (settings.shopCategory !== 'Kirana & Grocery' && isKiranaUdhaarLeak(udhaarKhata, settings.shopCategory)) {
+      const cleaned = filterOutKiranaSeedUdhaar(udhaarKhata, settings.shopCategory);
+      mutationVersionRef.current += 1;
+      setUdhaarKhata(cleaned);
+      setTimeout(() => {
+        syncPayloadNow({ udhaarKhata: cleaned, replaceUdhaarKhata: true });
+      }, 0);
+    }
+  }, [settings.shopCategory, catalog, udhaarKhata, applyStarterCatalogForCategory, syncPayloadNow]);
+
+  const switchCatalogToCategory = useCallback((category: ShopCategory, mode: 'replace' | 'merge' = 'replace') => {
+    if (mode === 'replace') {
+      const count = applyStarterCatalogForCategory(category);
+      addToast(`Loaded ${count} ${category} items with GST rates`, 'success', 'Category Stock Updated');
+      return;
+    }
+
+    const starterItems = getStarterCatalogForCategory(category).map(p => ({
+      ...p,
+      name: formatProductName(p.name),
+      lastUpdated: new Date().toISOString()
+    }));
+    const existingNames = new Set(stateRef.current.catalog.map(p => p.name.trim().toLowerCase()));
+    const toAdd = starterItems.filter(p => !existingNames.has(p.name.trim().toLowerCase()));
+    if (toAdd.length === 0) {
+      addToast(`All ${category} starter items are already in your stock`, 'info');
+      return;
+    }
+
+    const merged = [...stateRef.current.catalog, ...toAdd];
+    const toAddIds = new Set(toAdd.map(i => i.id));
+    const nextDeleted = stateRef.current.deletedProductIds.filter(id => !toAddIds.has(id));
+
+    mutationVersionRef.current += 1;
+    setCatalog(merged);
+    setDeletedProductIds(nextDeleted);
+    addToast(`Added ${toAdd.length} ${category} items with GST rates`, 'success', 'Stock Updated');
+    scheduleSyncAfterMutation();
+  }, [addToast, applyStarterCatalogForCategory, scheduleSyncAfterMutation]);
+
   const completeOnboarding = useCallback((profile: Partial<StoreSettings>) => {
-    setSettings(prev => ({
-      ...prev,
+    const prevCategory = stateRef.current.settings.shopCategory;
+    const targetCategory: ShopCategory = profile.shopCategory || prevCategory || 'Kirana & Grocery';
+    const nextSettings: StoreSettings = {
+      ...stateRef.current.settings,
       ...profile,
       onboardingCompleted: true
-    }));
+    };
+    setSettings(nextSettings);
+
+    if (
+      isAllStarterCatalog(stateRef.current.catalog) ||
+      isKiranaStarterLeak(stateRef.current.catalog, targetCategory) ||
+      targetCategory !== prevCategory
+    ) {
+      applyStarterCatalogForCategory(targetCategory, nextSettings);
+      addToast(
+        `${profile.storeName || 'Your shop'} is ready with ${targetCategory} stock & GST!`,
+        'success',
+        'Shop Profile Saved'
+      );
+      return;
+    }
+
     addToast(`${profile.storeName || 'Your shop'} is ready!`, 'success', 'Shop Profile Saved');
     scheduleSyncAfterMutation();
-  }, [addToast, scheduleSyncAfterMutation]);
+  }, [addToast, applyStarterCatalogForCategory, scheduleSyncAfterMutation]);
 
   // ----- Settings & Language -----
   const updateSettings = useCallback((s: Partial<StoreSettings>) => {
-    setSettings(prev => ({ ...prev, ...s }));
+    // Once shop onboarding is completed, shopCategory stays locked so Stock, GST & Khata cannot break
+    const isOnboarded = stateRef.current.settings.onboardingCompleted;
+    const sanitized: Partial<StoreSettings> = isOnboarded
+      ? (({ shopCategory: _locked, ...rest }) => rest)(s)
+      : s;
+    const nextSettings: StoreSettings = { ...stateRef.current.settings, ...sanitized };
+    setSettings(nextSettings);
+
+    if (sanitized.shopSyncId && sanitized.shopSyncId !== stateRef.current.settings.shopSyncId) {
+      addToast(`Connected to real-time sync channel: ${sanitized.shopSyncId}`, 'success', 'Branch Sync Updated');
+    }
+
     scheduleSyncAfterMutation();
-  }, [scheduleSyncAfterMutation]);
+  }, [addToast, scheduleSyncAfterMutation]);
 
   const setLocale = useCallback((l: Locale) => {
     setSettings(prev => ({
@@ -802,7 +1652,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       createdAt: new Date().toISOString(),
       account: input.account,
       direction: input.direction,
-      amount: Math.round(input.amount * 100) / 100,
+      amount: fromPaisa(toPaisa(input.amount)),
       category: input.category,
       description: input.description,
       partyName: input.partyName,
@@ -828,13 +1678,14 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     const now = new Date().toISOString();
     const refId = `contra_${Date.now()}`;
     const desc = note?.trim() || (fromAccount === 'Cash' ? 'Cash deposited to Bank' : 'Cash withdrawn from Bank');
+    const cleanAmt = fromPaisa(toPaisa(amount));
 
     const outTx: CashBankTransaction = {
       id: `cb_${Date.now()}_out`,
       createdAt: now,
       account: fromAccount,
       direction: 'out',
-      amount: Math.round(amount * 100) / 100,
+      amount: cleanAmt,
       category: 'Contra Transfer',
       description: `${desc} (to ${toAccount})`,
       paymentMode: fromAccount === 'Cash' ? 'Cash' : 'Bank Transfer',
@@ -845,7 +1696,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       createdAt: now,
       account: toAccount,
       direction: 'in',
-      amount: Math.round(amount * 100) / 100,
+      amount: cleanAmt,
       category: 'Contra Transfer',
       description: `${desc} (from ${fromAccount})`,
       paymentMode: toAccount === 'Cash' ? 'Cash' : 'Bank Transfer',
@@ -858,17 +1709,17 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   }, [addToast, scheduleSyncAfterMutation]);
 
   const cashInHand = useMemo(() => {
-    const delta = cashBankTransactions
+    const deltaPaisa = cashBankTransactions
       .filter(t => t.account === 'Cash')
-      .reduce((acc, t) => acc + (t.direction === 'in' ? t.amount : -t.amount), 0);
-    return Math.round(((settings.openingCash || 0) + delta) * 100) / 100;
+      .reduce((acc, t) => acc + (t.direction === 'in' ? toPaisa(t.amount) : -toPaisa(t.amount)), 0);
+    return fromPaisa(toPaisa(settings.openingCash || 0) + deltaPaisa);
   }, [cashBankTransactions, settings.openingCash]);
 
   const bankBalance = useMemo(() => {
-    const delta = cashBankTransactions
+    const deltaPaisa = cashBankTransactions
       .filter(t => t.account === 'Bank')
-      .reduce((acc, t) => acc + (t.direction === 'in' ? t.amount : -t.amount), 0);
-    return Math.round(((settings.openingBank || 0) + delta) * 100) / 100;
+      .reduce((acc, t) => acc + (t.direction === 'in' ? toPaisa(t.amount) : -toPaisa(t.amount)), 0);
+    return fromPaisa(toPaisa(settings.openingBank || 0) + deltaPaisa);
   }, [cashBankTransactions, settings.openingBank]);
 
   // ----- CATALOG OPERATIONS -----
@@ -881,17 +1732,37 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     const trackItcSeparately = stateRef.current.settings.gstTrackItcSeparately !== false;
 
     setCatalog(prev => {
-      const existingIdx = prev.findIndex(
-        p => p.id === product.id || (product.name && p.name.toLowerCase() === product.name.toLowerCase())
-      );
+      const normalizedIncomingTag = product.tagId !== undefined ? formatTagId(product.tagId) : undefined;
+      const incomingBrandNorm = (product.brand || '').trim().toLowerCase();
+      const existingIdx = prev.findIndex(p => {
+        if (product.id && p.id === product.id) return true;
+        if (!product.id && product.name && p.name.toLowerCase() === product.name.trim().toLowerCase()) {
+          const existingBrandNorm = (p.brand || '').trim().toLowerCase();
+          if (existingBrandNorm !== incomingBrandNorm) return false;
+          if (normalizedIncomingTag && p.tagId && formatTagId(p.tagId) !== normalizedIncomingTag) return false;
+          return true;
+        }
+        return false;
+      });
       if (existingIdx >= 0) {
         const existing = prev[existingIdx];
+        if (typeof product.stock === 'number' && product.stock !== existing.stock) {
+          explicitStockOverrideIdsRef.current.add(existing.id);
+        }
         const nextName = formatProductName(product.name || existing.name);
+        const nextBrand = product.brand !== undefined ? (product.brand.trim() || undefined) : existing.brand;
+        const requestedTag = normalizedIncomingTag !== undefined ? normalizedIncomingTag : (existing.tagId ? formatTagId(existing.tagId) : '');
+        const tagConflict = requestedTag ? findTagConflict(requestedTag, prev, existing.id) : undefined;
+        const nextTag = (!requestedTag || tagConflict)
+          ? generateUniqueTagId(requestedTag || nextName, nextBrand, prev, existing.id)
+          : requestedTag;
         const suggestedGst = suggestGstForProduct(nextName, product.category || existing.category);
-        const updated = {
+        const updated: Product = {
           ...existing,
           ...product,
           name: nextName,
+          brand: nextBrand,
+          tagId: nextTag,
           gstRate: typeof product.gstRate === 'number'
             ? product.gstRate
             : typeof existing.gstRate === 'number'
@@ -905,39 +1776,55 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         resultProduct = updated;
         return next;
       } else {
+        const cleanBrand = product.brand?.trim() || undefined;
+        const formattedName = formatProductName(product.name || 'New Item');
+        const requestedTag = normalizedIncomingTag || '';
+        const tagConflict = requestedTag ? findTagConflict(requestedTag, prev) : undefined;
+        const resolvedTag = (!requestedTag || tagConflict)
+          ? generateUniqueTagId(requestedTag || formattedName, cleanBrand, prev)
+          : requestedTag;
         const autoAliases = product.name ? generateAutoAliases(product.name) : [];
-        const mergedAliases = Array.from(new Set([...(product.aliases || []), ...autoAliases]));
+        const brandAliases = cleanBrand
+          ? [`${cleanBrand.toLowerCase()} ${formattedName.toLowerCase()}`, `${formattedName.toLowerCase()} ${cleanBrand.toLowerCase()}`]
+          : [];
+        const mergedAliases = Array.from(new Set([...(product.aliases || []), ...autoAliases, ...brandAliases, resolvedTag.toLowerCase()]));
         const suggestedGst = suggestGstForProduct(product.name || 'New Item', product.category);
         const finalGstRate = typeof product.gstRate === 'number' ? product.gstRate : suggestedGst.gstRate;
         const qty = Math.max(0, Number(product.stock) || 0);
         const rawUnitBuy = Math.max(0, Number(product.buyingPrice) || 0);
 
         let finalUnitBuy = rawUnitBuy;
-        let baseTotal = Math.round(rawUnitBuy * qty * 100) / 100;
-        let gstTotal = 0;
-        let totalPaid = baseTotal;
+        let basePaisa = mulQtyPaisa(rawUnitBuy, qty);
+        let gstPaisa = 0;
+        let totalPaidPaisa = basePaisa;
 
         if (rawUnitBuy > 0 && qty > 0 && finalGstRate > 0) {
           if (options?.gstInclusiveBuy) {
-            totalPaid = Math.round(rawUnitBuy * qty * 100) / 100;
-            baseTotal = Math.round((totalPaid / (1 + finalGstRate / 100)) * 100) / 100;
-            gstTotal = Math.round((totalPaid - baseTotal) * 100) / 100;
+            const extracted = extractInclusiveGstPaisa(basePaisa, finalGstRate, 'intra');
+            totalPaidPaisa = extracted.totalPaisa;
+            basePaisa = extracted.taxablePaisa;
+            gstPaisa = extracted.gstPaisa;
           } else {
-            baseTotal = Math.round(rawUnitBuy * qty * 100) / 100;
-            gstTotal = Math.round((baseTotal * (finalGstRate / 100)) * 100) / 100;
-            totalPaid = Math.round((baseTotal + gstTotal) * 100) / 100;
+            const calc = calcExclusiveGstPaisa(basePaisa, finalGstRate, 'intra');
+            basePaisa = calc.taxablePaisa;
+            gstPaisa = calc.gstPaisa;
+            totalPaidPaisa = calc.totalPaisa;
           }
-          // If ITC is tracked in GST Paid vs GST Collected, Avg Buy stays ex-GST; otherwise add GST into Avg Buy
           finalUnitBuy = trackItcSeparately
-            ? Math.round((baseTotal / qty) * 100) / 100
-            : Math.round((totalPaid / qty) * 100) / 100;
+            ? fromPaisa(Math.round(basePaisa / qty))
+            : fromPaisa(Math.round(totalPaidPaisa / qty));
         }
 
+        const baseTotal = fromPaisa(basePaisa);
+        const gstTotal = fromPaisa(gstPaisa);
+        const totalPaid = fromPaisa(totalPaidPaisa);
+
         const newId = product.id || `prod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-        const formattedName = formatProductName(product.name || 'New Item');
         const newItem: Product = {
           id: newId,
           name: formattedName,
+          brand: cleanBrand,
+          tagId: resolvedTag,
           aliases: mergedAliases,
           buyingPrice: finalUnitBuy,
           sellingPrice: Number(product.sellingPrice) || 0,
@@ -989,6 +1876,12 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const bulkUpdateCatalog = useCallback((items: Product[]) => {
     const now = new Date().toISOString();
     const keptIds = new Set(items.map(i => i.id));
+    items.forEach(nextItem => {
+      const oldItem = stateRef.current.catalog.find(p => p.id === nextItem.id);
+      if (oldItem && oldItem.stock !== nextItem.stock) {
+        explicitStockOverrideIdsRef.current.add(nextItem.id);
+      }
+    });
     setCatalog(prev => {
       const removedIds = prev.filter(p => !keptIds.has(p.id)).map(p => p.id);
       if (removedIds.length > 0) {
@@ -1020,6 +1913,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   }, [scheduleSyncAfterMutation]);
 
   const adjustStockStepper = useCallback((productId: string, delta: number) => {
+    enqueueStockDelta(productId, delta);
     if (delta < 0) {
       setCatalog(prev => {
         const item = prev.find(p => p.id === productId);
@@ -1038,7 +1932,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       ));
     }
     scheduleSyncAfterMutation();
-  }, [scheduleSyncAfterMutation]);
+  }, [enqueueStockDelta, scheduleSyncAfterMutation]);
 
   const applyRestock = useCallback((
     productName: string,
@@ -1049,6 +1943,10 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     let result!: RestockResult;
     const now = new Date().toISOString();
     const trackItcSeparately = stateRef.current.settings.gstTrackItcSeparately !== false;
+    const preMatch = findBestProductMatch(productName, stateRef.current.catalog);
+    if (preMatch && qty !== 0) {
+      enqueueStockDelta(preMatch.product.id, qty);
+    }
 
     setCatalog(prev => {
       const match = findBestProductMatch(productName, prev);
@@ -1064,24 +1962,31 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         let gstAmt = 0;
 
         if (totalCost !== undefined && qty > 0) {
-          let baseCost = totalCost;
-          let totalPaid = totalCost;
+          let basePaisa = toPaisa(totalCost);
+          let totalPaidPaisa = basePaisa;
+          let gstPaisa = 0;
           if (itemGstRate > 0) {
             if (options?.gstInclusiveCost) {
-              baseCost = Math.round((totalCost / (1 + itemGstRate / 100)) * 100) / 100;
-              gstAmt = Math.round((totalCost - baseCost) * 100) / 100;
-              totalPaid = Math.round(totalCost * 100) / 100;
+              const extracted = extractInclusiveGstPaisa(basePaisa, itemGstRate, options?.supplyType || 'intra');
+              basePaisa = extracted.taxablePaisa;
+              gstPaisa = extracted.gstPaisa;
+              totalPaidPaisa = extracted.totalPaisa;
             } else {
-              baseCost = Math.round(totalCost * 100) / 100;
-              gstAmt = Math.round((baseCost * (itemGstRate / 100)) * 100) / 100;
-              totalPaid = Math.round((baseCost + gstAmt) * 100) / 100;
+              const calc = calcExclusiveGstPaisa(basePaisa, itemGstRate, options?.supplyType || 'intra');
+              basePaisa = calc.taxablePaisa;
+              gstPaisa = calc.gstPaisa;
+              totalPaidPaisa = calc.totalPaisa;
             }
           }
 
+          const baseCost = fromPaisa(basePaisa);
+          const totalPaid = fromPaisa(totalPaidPaisa);
+          gstAmt = fromPaisa(gstPaisa);
+
           // Because ITC tracks GST Paid vs GST Collected separately, do NOT add Input GST to Avg Buy Price when ITC tracking is active.
-          const costForAvg = trackItcSeparately ? baseCost : totalPaid;
-          batchCostPerUnit = costForAvg / qty;
-          newAvgBuyPrice = ((oldStock * oldBuyPrice) + costForAvg) / newStock;
+          const costForAvgPaisa = trackItcSeparately ? basePaisa : totalPaidPaisa;
+          batchCostPerUnit = fromPaisa(Math.round(costForAvgPaisa / qty));
+          newAvgBuyPrice = calcWeightedAvgBuyRupees(oldStock, oldBuyPrice, qty, fromPaisa(costForAvgPaisa));
 
           if (!options?.skipInputGstRecord && gstAmt > 0) {
             const purchaseEntry: StockPurchaseRecord = {
@@ -1136,22 +2041,27 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       } else {
         const suggested = suggestGstForProduct(productName);
         const itemGstRate = options?.gstRateOverride ?? suggested.gstRate;
-        let baseCost = totalCost ?? 0;
-        let gstAmt = 0;
-        let totalPaid = baseCost;
+        let basePaisa = toPaisa(totalCost ?? 0);
+        let gstPaisa = 0;
+        let totalPaidPaisa = basePaisa;
         if (totalCost !== undefined && qty > 0 && itemGstRate > 0) {
           if (options?.gstInclusiveCost) {
-            baseCost = Math.round((totalCost / (1 + itemGstRate / 100)) * 100) / 100;
-            gstAmt = Math.round((totalCost - baseCost) * 100) / 100;
-            totalPaid = Math.round(totalCost * 100) / 100;
+            const extracted = extractInclusiveGstPaisa(basePaisa, itemGstRate, options?.supplyType || 'intra');
+            basePaisa = extracted.taxablePaisa;
+            gstPaisa = extracted.gstPaisa;
+            totalPaidPaisa = extracted.totalPaisa;
           } else {
-            baseCost = Math.round(totalCost * 100) / 100;
-            gstAmt = Math.round((baseCost * (itemGstRate / 100)) * 100) / 100;
-            totalPaid = Math.round((baseCost + gstAmt) * 100) / 100;
+            const calc = calcExclusiveGstPaisa(basePaisa, itemGstRate, options?.supplyType || 'intra');
+            basePaisa = calc.taxablePaisa;
+            gstPaisa = calc.gstPaisa;
+            totalPaidPaisa = calc.totalPaisa;
           }
         }
-        const costForAvg = trackItcSeparately ? baseCost : totalPaid;
-        const unitBuyPrice = qty > 0 && totalCost !== undefined ? costForAvg / qty : 0;
+        const baseCost = fromPaisa(basePaisa);
+        const gstAmt = fromPaisa(gstPaisa);
+        const totalPaid = fromPaisa(totalPaidPaisa);
+        const costForAvgPaisa = trackItcSeparately ? basePaisa : totalPaidPaisa;
+        const unitBuyPrice = qty > 0 && totalCost !== undefined ? fromPaisa(Math.round(costForAvgPaisa / qty)) : 0;
         const suggestedSellPrice = Math.round((unitBuyPrice * 1.25) || (unitBuyPrice + 2));
         const autoAliases = generateAutoAliases(productName);
         const formattedName = formatProductName(productName);
@@ -1226,50 +2136,93 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       result = { success: true, message: `${actionText} ${item.name}. New stock: ${newStock}.` };
       return prev.map(p => p.id === item.id ? { ...p, stock: newStock, lastUpdated: new Date().toISOString() } : p);
     });
+    const preDeductMatch = findBestProductMatch(productName, stateRef.current.catalog);
+    if (preDeductMatch) {
+      enqueueStockDelta(preDeductMatch.product.id, -Math.abs(qty));
+    }
     scheduleSyncAfterMutation();
     return result;
-  }, [scheduleSyncAfterMutation]);
+  }, [enqueueStockDelta, scheduleSyncAfterMutation]);
 
   // ----- ACTIVE BILL OPERATIONS -----
-  const addItemToBill = useCallback((product: Product, qty: number = 1): { success: boolean; message?: string } => {
+  const addItemToBill = useCallback((
+    product: Product,
+    qty: number = 1,
+    meta?: AddBillItemMeta
+  ): { success: boolean; message?: string } => {
     const cleanQty = Math.round(qty * 1000) / 1000;
     const alreadyOnBill = activeBillItems.find(i => i.productId === product.id)?.qty ?? 0;
     const totalRequested = Math.round((alreadyOnBill + cleanQty) * 1000) / 1000;
-    if (product.stock >= 0 && totalRequested > product.stock) {
+    if (!meta?.skipStockCheck && product.stock >= 0 && totalRequested > product.stock) {
       return {
         success: false,
         message: `Only ${product.stock} unit${product.stock === 1 ? '' : 's'} of ${product.name} in stock (${alreadyOnBill} already on bill).`
       };
     }
     const itemGstRate = product.gstRate ?? suggestGstForProduct(product.name, product.category).gstRate;
+    const isLowConfidence = meta?.matchConfidence !== undefined && meta.matchConfidence < 0.82;
+    const hasAmbiguity = Boolean(meta?.ambiguityPair);
+    const shouldFlag = isLowConfidence || hasAmbiguity;
+    const flagReason = hasAmbiguity
+      ? `Ambiguous qty: ${meta!.ambiguityPair![0]} vs ${meta!.ambiguityPair![1]}`
+      : isLowConfidence
+      ? `Low confidence match (${Math.round((meta?.matchConfidence || 0) * 100)}%) — verify SKU`
+      : undefined;
+
     setActiveBillItems(prev => {
       const existingIdx = prev.findIndex(item => item.productId === product.id);
       if (existingIdx >= 0) {
         const item = prev[existingIdx];
         const nextQty = Math.round((item.qty + cleanQty) * 1000) / 1000;
-        const nextSub = Math.round(nextQty * item.sellingPrice * 100) / 100;
-        const updated = {
+        const subPaisa = mulQtyPaisa(item.sellingPrice, nextQty);
+        const tax = calcExclusiveGstPaisa(subPaisa, itemGstRate, 'intra');
+        const updated: BillItem = {
           ...item,
           qty: nextQty,
-          subtotal: nextSub,
+          subtotal: fromPaisa(subPaisa),
           gstRate: itemGstRate,
-          gstAmount: Math.round(nextSub * (itemGstRate / 100) * 100) / 100
+          gstAmount: fromPaisa(tax.gstPaisa),
+          cgstAmount: fromPaisa(tax.cgstPaisa),
+          sgstAmount: fromPaisa(tax.sgstPaisa),
+          igstAmount: fromPaisa(tax.igstPaisa),
+          spokenPhrase: meta?.spokenPhrase || item.spokenPhrase,
+          matchConfidence: meta?.matchConfidence ?? item.matchConfidence,
+          matchedByAlias: meta?.matchedByAlias ?? item.matchedByAlias,
+          matchedByTag: meta?.matchedByTag ?? item.matchedByTag,
+          brand: product.brand || item.brand,
+          tagId: product.tagId || item.tagId,
+          ambiguityPair: meta?.ambiguityPair || item.ambiguityPair,
+          flagged: shouldFlag || item.flagged,
+          flagReason: flagReason || item.flagReason
         };
         const next = [...prev];
         next[existingIdx] = updated;
         return next;
       } else {
-        const sub = Math.round(cleanQty * product.sellingPrice * 100) / 100;
+        const subPaisa = mulQtyPaisa(product.sellingPrice, cleanQty);
+        const tax = calcExclusiveGstPaisa(subPaisa, itemGstRate, 'intra');
         return [...prev, {
           productId: product.id,
           name: product.name,
+          brand: product.brand,
+          tagId: product.tagId,
           qty: cleanQty,
           unit: product.unit,
           sellingPrice: product.sellingPrice,
           buyingPriceSnapshot: product.buyingPrice,
-          subtotal: sub,
+          subtotal: fromPaisa(subPaisa),
           gstRate: itemGstRate,
-          gstAmount: Math.round(sub * (itemGstRate / 100) * 100) / 100
+          gstAmount: fromPaisa(tax.gstPaisa),
+          cgstAmount: fromPaisa(tax.cgstPaisa),
+          sgstAmount: fromPaisa(tax.sgstPaisa),
+          igstAmount: fromPaisa(tax.igstPaisa),
+          spokenPhrase: meta?.spokenPhrase,
+          matchConfidence: meta?.matchConfidence,
+          matchedByAlias: meta?.matchedByAlias,
+          matchedByTag: meta?.matchedByTag,
+          ambiguityPair: meta?.ambiguityPair,
+          flagged: shouldFlag,
+          flagReason
         }];
       }
     });
@@ -1282,19 +2235,33 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     qty: number = 1,
     gstRate?: number,
     unit?: string,
-    barcode?: string
+    barcode?: string,
+    brand?: string,
+    tagId?: string
   ): Product => {
     const cleanQty = Math.round(qty * 1000) / 1000;
     const formattedName = formatProductName(name);
+    const cleanBrand = brand?.trim() || undefined;
+    const requestedTag = tagId ? formatTagId(tagId) : '';
+    const existingCatalog = stateRef.current.catalog;
+    const resolvedTag = (!requestedTag || findTagConflict(requestedTag, existingCatalog))
+      ? generateUniqueTagId(requestedTag || formattedName, cleanBrand, existingCatalog)
+      : requestedTag;
     const autoAliases = generateAutoAliases(formattedName);
+    const brandAliases = cleanBrand
+      ? [`${cleanBrand.toLowerCase()} ${formattedName.toLowerCase()}`, `${formattedName.toLowerCase()} ${cleanBrand.toLowerCase()}`]
+      : [];
     const suggested = suggestGstForProduct(formattedName);
     const resolvedGstRate = typeof gstRate === 'number' ? gstRate : suggested.gstRate;
+    const cleanPrice = fromPaisa(toPaisa(price));
     const newProduct: Product = {
       id: `prod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       name: formattedName,
-      aliases: autoAliases,
+      brand: cleanBrand,
+      tagId: resolvedTag,
+      aliases: Array.from(new Set([...autoAliases, ...brandAliases, resolvedTag.toLowerCase()])),
       buyingPrice: 0,
-      sellingPrice: price,
+      sellingPrice: cleanPrice,
       stock: Math.max(10, Math.ceil(cleanQty)),
       lowStockThreshold: 5,
       gstRate: resolvedGstRate,
@@ -1304,42 +2271,143 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       category: 'General',
       lastUpdated: new Date().toISOString()
     };
-    const sub = Math.round(cleanQty * price * 100) / 100;
+    const subPaisa = mulQtyPaisa(cleanPrice, cleanQty);
+    const tax = calcExclusiveGstPaisa(subPaisa, resolvedGstRate, 'intra');
     setCatalog(prev => [newProduct, ...prev]);
     setActiveBillItems(prev => [...prev, {
       productId: newProduct.id,
       name: newProduct.name,
+      brand: newProduct.brand,
+      tagId: newProduct.tagId,
       qty: cleanQty,
       unit: newProduct.unit,
-      sellingPrice: price,
+      sellingPrice: cleanPrice,
       buyingPriceSnapshot: 0,
-      subtotal: sub,
+      subtotal: fromPaisa(subPaisa),
       gstRate: resolvedGstRate,
-      gstAmount: Math.round(sub * (resolvedGstRate / 100) * 100) / 100
+      gstAmount: fromPaisa(tax.gstPaisa),
+      cgstAmount: fromPaisa(tax.cgstPaisa),
+      sgstAmount: fromPaisa(tax.sgstPaisa),
+      igstAmount: fromPaisa(tax.igstPaisa)
     }]);
     scheduleSyncAfterMutation();
     return newProduct;
   }, [scheduleSyncAfterMutation]);
 
-  const updateBillItemQty = useCallback((productId: string, qty: number): { success: boolean; message?: string } => {
+  const updateBillItemQty = useCallback((
+    productId: string,
+    qty: number,
+    options?: { skipStockCheck?: boolean }
+  ): { success: boolean; message?: string } => {
     const cleanQty = Math.round(qty * 1000) / 1000;
     if (cleanQty <= 0) {
       setActiveBillItems(prev => prev.filter(i => i.productId !== productId));
       return { success: true };
     }
     const product = catalog.find(p => p.id === productId);
-    if (product && product.stock >= 0 && cleanQty > product.stock) {
+    if (!options?.skipStockCheck && product && product.stock >= 0 && cleanQty > product.stock) {
       return {
         success: false,
         message: `Only ${product.stock} unit${product.stock === 1 ? '' : 's'} of ${product.name} available in stock.`
       };
     }
-    setActiveBillItems(prev => prev.map(item => item.productId === productId
-      ? { ...item, qty: cleanQty, subtotal: Math.round(cleanQty * item.sellingPrice * 100) / 100 }
-      : item
-    ));
+    setActiveBillItems(prev => prev.map(item => {
+      if (item.productId !== productId) return item;
+      const subPaisa = mulQtyPaisa(item.sellingPrice, cleanQty);
+      const gstRate = item.gstRate ?? 0;
+      const tax = calcExclusiveGstPaisa(subPaisa, gstRate, 'intra');
+      return {
+        ...item,
+        qty: cleanQty,
+        subtotal: fromPaisa(subPaisa),
+        gstAmount: fromPaisa(tax.gstPaisa),
+        cgstAmount: fromPaisa(tax.cgstPaisa),
+        sgstAmount: fromPaisa(tax.sgstPaisa),
+        igstAmount: fromPaisa(tax.igstPaisa)
+      };
+    }));
     return { success: true };
   }, [catalog]);
+
+  const swapBillItemSku = useCallback((oldProductId: string, newProduct: Product, spokenPhraseOverride?: string) => {
+    const oldItem = activeBillItems.find(i => i.productId === oldProductId);
+    if (!oldItem) return;
+    const phraseToLearn = spokenPhraseOverride || oldItem.spokenPhrase || oldItem.name;
+    if (phraseToLearn && newProduct.id !== oldProductId) {
+      saveMerchantVocabAlias(phraseToLearn, newProduct.id);
+      addToast(`Learned voice alias: "${normalizeText(phraseToLearn)}" → ${newProduct.name}`, 'info', 'Shop Vocabulary Saved');
+    }
+
+    const itemGstRate = newProduct.gstRate ?? suggestGstForProduct(newProduct.name, newProduct.category).gstRate;
+    setActiveBillItems(prev => {
+      const existingTarget = prev.find(i => i.productId === newProduct.id && i.productId !== oldProductId);
+      if (existingTarget) {
+        const mergedQty = Math.round((existingTarget.qty + oldItem.qty) * 1000) / 1000;
+        const subPaisa = mulQtyPaisa(newProduct.sellingPrice, mergedQty);
+        const tax = calcExclusiveGstPaisa(subPaisa, itemGstRate, 'intra');
+        return prev
+          .filter(i => i.productId !== oldProductId)
+          .map(i => i.productId === newProduct.id ? {
+            ...i,
+            qty: mergedQty,
+            subtotal: fromPaisa(subPaisa),
+            gstRate: itemGstRate,
+            gstAmount: fromPaisa(tax.gstPaisa),
+            cgstAmount: fromPaisa(tax.cgstPaisa),
+            sgstAmount: fromPaisa(tax.sgstPaisa),
+            igstAmount: fromPaisa(tax.igstPaisa),
+            flagged: false,
+            flagReason: undefined,
+            ambiguityPair: undefined
+          } : i);
+      }
+      const subPaisa = mulQtyPaisa(newProduct.sellingPrice, oldItem.qty);
+      const tax = calcExclusiveGstPaisa(subPaisa, itemGstRate, 'intra');
+      return prev.map(i => i.productId === oldProductId ? {
+        ...i,
+        productId: newProduct.id,
+        name: newProduct.name,
+        brand: newProduct.brand,
+        tagId: newProduct.tagId,
+        unit: newProduct.unit,
+        sellingPrice: newProduct.sellingPrice,
+        buyingPriceSnapshot: newProduct.buyingPrice,
+        subtotal: fromPaisa(subPaisa),
+        gstRate: itemGstRate,
+        gstAmount: fromPaisa(tax.gstPaisa),
+        cgstAmount: fromPaisa(tax.cgstPaisa),
+        sgstAmount: fromPaisa(tax.sgstPaisa),
+        igstAmount: fromPaisa(tax.igstPaisa),
+        flagged: false,
+        flagReason: undefined,
+        ambiguityPair: undefined,
+        matchedByAlias: true,
+        matchedByTag: false
+      } : i);
+    });
+  }, [activeBillItems, saveMerchantVocabAlias, addToast]);
+
+  const resolveBillItemFlag = useCallback((productId: string, overrideQty?: number) => {
+    setActiveBillItems(prev => prev.map(item => {
+      if (item.productId !== productId) return item;
+      const nextQty = overrideQty !== undefined ? Math.round(overrideQty * 1000) / 1000 : item.qty;
+      const subPaisa = mulQtyPaisa(item.sellingPrice, nextQty);
+      const tax = calcExclusiveGstPaisa(subPaisa, item.gstRate ?? 0, 'intra');
+      return {
+        ...item,
+        qty: nextQty,
+        subtotal: fromPaisa(subPaisa),
+        gstAmount: fromPaisa(tax.gstPaisa),
+        cgstAmount: fromPaisa(tax.cgstPaisa),
+        sgstAmount: fromPaisa(tax.sgstPaisa),
+        igstAmount: fromPaisa(tax.igstPaisa),
+        flagged: false,
+        flagReason: undefined,
+        ambiguityPair: undefined,
+        confirmed: true
+      };
+    }));
+  }, []);
 
   const removeBillItem = useCallback((productId: string) => {
     setActiveBillItems(prev => prev.filter(i => i.productId !== productId));
@@ -1347,22 +2415,48 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   const clearActiveBill = useCallback(() => setActiveBillItems([]), []);
 
-  // Enrich active bill items dynamically with each catalog product's GST %
+  // Enrich active bill items dynamically with each catalog product's GST % using integer-paisa math
   const activeBillItemsWithGst = useMemo(() => {
     return activeBillItems.map(item => {
       const prod = catalog.find(p => p.id === item.productId);
       const gstRate = prod?.gstRate ?? item.gstRate ?? suggestGstForProduct(item.name, prod?.category).gstRate;
-      const gstAmount = Math.round(item.subtotal * (gstRate / 100) * 100) / 100;
-      return { ...item, gstRate, gstAmount };
+      const subPaisa = mulQtyPaisa(item.sellingPrice, item.qty);
+      const tax = calcExclusiveGstPaisa(subPaisa, gstRate, 'intra');
+      return {
+        ...item,
+        subtotal: fromPaisa(subPaisa),
+        gstRate,
+        gstAmount: fromPaisa(tax.gstPaisa),
+        cgstAmount: fromPaisa(tax.cgstPaisa),
+        sgstAmount: fromPaisa(tax.sgstPaisa),
+        igstAmount: fromPaisa(tax.igstPaisa)
+      };
     });
   }, [activeBillItems, catalog]);
 
-  const billSubtotal = Math.round(activeBillItemsWithGst.reduce((acc, item) => acc + item.subtotal, 0) * 100) / 100;
-  const billGstAmount = Math.round(activeBillItemsWithGst.reduce((acc, item) => acc + (item.gstAmount || 0), 0) * 100) / 100;
-  const grandTotal = Math.round((billSubtotal + billGstAmount) * 100) / 100;
-  const totalCostSnapshot = activeBillItemsWithGst.reduce((acc, item) => acc + (item.qty * item.buyingPriceSnapshot), 0);
+  const billSubtotal = useMemo(() => {
+    const sumPaisa = activeBillItemsWithGst.reduce((acc, item) => acc + toPaisa(item.subtotal), 0);
+    return fromPaisa(sumPaisa);
+  }, [activeBillItemsWithGst]);
 
-  // ----- CHECKOUT (Synchronous computation + Immediate atomic backend persistence) -----
+  const billGstAmount = useMemo(() => {
+    const sumPaisa = activeBillItemsWithGst.reduce((acc, item) => acc + toPaisa(item.gstAmount || 0), 0);
+    return fromPaisa(sumPaisa);
+  }, [activeBillItemsWithGst]);
+
+  const grandTotal = useMemo(() => {
+    return fromPaisa(toPaisa(billSubtotal) + toPaisa(billGstAmount));
+  }, [billSubtotal, billGstAmount]);
+
+  const totalCostSnapshot = useMemo(() => {
+    const costPaisa = activeBillItemsWithGst.reduce(
+      (acc, item) => acc + mulQtyPaisa(item.buyingPriceSnapshot, item.qty),
+      0
+    );
+    return fromPaisa(costPaisa);
+  }, [activeBillItemsWithGst]);
+
+  // ----- CHECKOUT (Idempotent + Integer-Paisa Math + Explicit UPI Verification + Returns) -----
   const checkoutBill = useCallback((
     paymentMode: BillPaymentMode = 'Cash',
     customerName?: string,
@@ -1370,31 +2464,93 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     options?: BillCheckoutOptions
   ): Bill | null => {
     if (activeBillItemsWithGst.length === 0) return null;
+
+    const idempotencyKey = options?.idempotencyKey || generateIdempotencyUUID();
+    const existingDuplicate = stateRef.current.bills.find(b => b.idempotencyKey === idempotencyKey);
+    if (existingDuplicate || processedIdempotencyKeysRef.current.has(idempotencyKey)) {
+      if (existingDuplicate) {
+        setLastCompletedBill(existingDuplicate);
+        setActiveBillItems([]);
+        return existingDuplicate;
+      }
+      return null;
+    }
+
+    const txType: BillTransactionType = options?.transactionType || 'SALE';
+    const supplyType = options?.supplyType || 'intra';
+
+    // Explicit UPI verification guard for sales
+    if (paymentMode === 'UPI' && txType === 'SALE' && options?.upiPaymentStatus !== 'MERCHANT_CONFIRMED') {
+      addToast('Tap "Confirm Payment Received" after verifying UPI payment.', 'warning', 'UPI Verification Required');
+      return null;
+    }
+
+    processedIdempotencyKeysRef.current.add(idempotencyKey);
     mutationVersionRef.current += 1;
 
     const year = new Date().getFullYear();
     const count = stateRef.current.bills.length + 1;
-    const billId = `INV-${year}-${String(count).padStart(4, '0')}`;
+    const devSuffix = deviceClientIdRef.current.slice(-2).toUpperCase();
+    const billPrefix = txType === 'RETURN' ? 'RET' : 'INV';
+    const billId = `${billPrefix}-${year}-${String(count).padStart(4, '0')}-${devSuffix}`;
     const now = new Date().toISOString();
-    const subtotalAmt = activeBillItemsWithGst.reduce((acc, item) => acc + item.subtotal, 0);
-    const gstAmt = Math.round(activeBillItemsWithGst.reduce((acc, item) => acc + (item.gstAmount || 0), 0) * 100) / 100;
-    const effectiveRate = subtotalAmt > 0 ? Math.round(((gstAmt / subtotalAmt) * 100) * 100) / 100 : 0;
-    const totalAmt = subtotalAmt + gstAmt;
-    const totalCost = activeBillItemsWithGst.reduce((acc, item) => acc + (item.qty * item.buyingPriceSnapshot), 0);
-    const totalProfit = subtotalAmt - totalCost;
+
+    let subtotalPaisa = 0;
+    let gstPaisa = 0;
+    let cgstPaisa = 0;
+    let sgstPaisa = 0;
+    let igstPaisa = 0;
+    let totalCostPaisa = 0;
+
+    const sign = txType === 'RETURN' ? -1 : 1;
+
+    const finalisedItems: BillItem[] = activeBillItemsWithGst.map(item => {
+      const lineSubPaisa = mulQtyPaisa(item.sellingPrice, item.qty);
+      const lineTax = calcExclusiveGstPaisa(lineSubPaisa, item.gstRate ?? 0, supplyType);
+      const lineCostPaisa = mulQtyPaisa(item.buyingPriceSnapshot, item.qty);
+
+      subtotalPaisa += lineSubPaisa;
+      gstPaisa += lineTax.gstPaisa;
+      cgstPaisa += lineTax.cgstPaisa;
+      sgstPaisa += lineTax.sgstPaisa;
+      igstPaisa += lineTax.igstPaisa;
+      totalCostPaisa += lineCostPaisa;
+
+      return {
+        ...item,
+        subtotal: fromPaisa(sign * lineSubPaisa),
+        gstAmount: fromPaisa(sign * lineTax.gstPaisa),
+        cgstAmount: fromPaisa(sign * lineTax.cgstPaisa),
+        sgstAmount: fromPaisa(sign * lineTax.sgstPaisa),
+        igstAmount: fromPaisa(sign * lineTax.igstPaisa),
+        confirmed: true,
+        flagged: false
+      };
+    });
+
+    const totalPaisa = subtotalPaisa + gstPaisa;
+    const totalProfitPaisa = subtotalPaisa - totalCostPaisa;
+    const effectiveRate = subtotalPaisa > 0 ? Math.round((gstPaisa / subtotalPaisa) * 10000) / 100 : 0;
 
     const newBill: Bill = {
       id: billId,
+      idempotencyKey,
+      billingStage: 'FINALISED',
+      upiPaymentStatus: paymentMode === 'UPI' ? (options?.upiPaymentStatus || 'MERCHANT_CONFIRMED') : undefined,
+      transactionType: txType,
       createdAt: now,
       paymentMode,
-      items: [...activeBillItemsWithGst],
-      subtotalAmount: Math.round(subtotalAmt * 100) / 100,
-      gstAmount: gstAmt,
+      items: finalisedItems,
+      subtotalAmount: fromPaisa(sign * subtotalPaisa),
+      gstAmount: fromPaisa(sign * gstPaisa),
+      cgstAmount: fromPaisa(sign * cgstPaisa),
+      sgstAmount: fromPaisa(sign * sgstPaisa),
+      igstAmount: fromPaisa(sign * igstPaisa),
       gstRateApplied: effectiveRate,
-      supplyType: options?.supplyType || 'intra',
-      totalAmount: Math.round(totalAmt * 100) / 100,
-      totalCost: Math.round(totalCost * 100) / 100,
-      totalProfit: Math.round(totalProfit * 100) / 100,
+      supplyType,
+      totalAmount: fromPaisa(sign * totalPaisa),
+      totalCost: fromPaisa(sign * totalCostPaisa),
+      totalProfit: fromPaisa(sign * totalProfitPaisa),
       customerPhone: customerPhone || undefined,
       customerName: customerName || undefined,
       isDelivery: options?.isDelivery || false,
@@ -1402,14 +2558,17 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       udhaarSettled: false
     };
 
-    // 1. Compute updated stock catalog immediately
+    // 1. Compute updated stock catalog immediately (deduct on SALE, restock on RETURN)
     const nextCatalog = stateRef.current.catalog.map(p => {
       const matchingLines = activeBillItemsWithGst.filter(l => l.productId === p.id);
       if (matchingLines.length === 0) return p;
-      const deductedQty = matchingLines.reduce((acc, l) => acc + l.qty, 0);
+      const lineQty = matchingLines.reduce((acc, l) => acc + l.qty, 0);
+      const nextStock = txType === 'RETURN'
+        ? Math.round((p.stock + lineQty) * 1000) / 1000
+        : Math.max(0, Math.round((p.stock - lineQty) * 1000) / 1000);
       return {
         ...p,
-        stock: Math.max(0, Math.round((p.stock - deductedQty) * 1000) / 1000),
+        stock: nextStock,
         lastUpdated: now
       };
     });
@@ -1417,62 +2576,86 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     // 2. Compute updated leakage
     const nextLeakage = [...stateRef.current.stockLeakage];
     activeBillItemsWithGst.forEach(line => {
+      const lineSubPaisa = mulQtyPaisa(line.sellingPrice, line.qty);
       const idx = nextLeakage.findIndex(r => r.productId === line.productId);
       if (idx >= 0) {
-        nextLeakage[idx] = {
-          ...nextLeakage[idx],
-          billedOutflowValue: nextLeakage[idx].billedOutflowValue + line.subtotal
-        };
-      } else {
+        const curPaisa = toPaisa(nextLeakage[idx].billedOutflowValue);
+        const nextVal = fromPaisa(Math.max(0, curPaisa + sign * lineSubPaisa));
+        nextLeakage[idx] = { ...nextLeakage[idx], billedOutflowValue: nextVal };
+      } else if (txType === 'SALE') {
         nextLeakage.push({
           productId: line.productId,
           productName: line.name,
-          billedOutflowValue: line.subtotal,
+          billedOutflowValue: fromPaisa(lineSubPaisa),
           unbildedReductionValue: 0
         });
       }
     });
 
-    // 3. Compute updated Udhaar or Cash/Bank
+    // 3. Compute updated Udhaar or Cash/Bank (integer-paisa math)
     let nextUdhaar = [...stateRef.current.udhaarKhata];
     let nextCashBank = [...stateRef.current.cashBankTransactions];
+    const absTotalRupees = fromPaisa(totalPaisa);
 
     if (paymentMode === 'Udhaar' && customerName) {
       const idx = nextUdhaar.findIndex(e => e.customerName.toLowerCase() === customerName.toLowerCase());
-      if (idx >= 0) {
-        const entry = nextUdhaar[idx];
-        nextUdhaar[idx] = {
-          ...entry,
-          phone: customerPhone || entry.phone,
-          bills: [...entry.bills, newBill],
-          totalOutstanding: Math.round((entry.totalOutstanding + newBill.totalAmount) * 100) / 100,
-          lastBilledAt: now,
-          lastUpdated: now
-        };
+      if (txType === 'RETURN') {
+        if (idx >= 0) {
+          const entry = nextUdhaar[idx];
+          const nextOutstandingPaisa = Math.max(0, toPaisa(entry.totalOutstanding) - totalPaisa);
+          const creditRecord = {
+            id: `ret_${Date.now()}`,
+            amount: absTotalRupees,
+            paymentMode: 'Cash' as const,
+            createdAt: now,
+            note: `Wapas Liya Return (${billId})`
+          };
+          nextUdhaar[idx] = {
+            ...entry,
+            bills: [...entry.bills, newBill],
+            settlements: [creditRecord, ...(entry.settlements || [])],
+            totalOutstanding: fromPaisa(nextOutstandingPaisa),
+            lastUpdated: now
+          };
+        }
       } else {
-        nextUdhaar.unshift({
-          id: `khata_${Date.now()}`,
-          customerName,
-          phone: customerPhone,
-          creditLimit: null,
-          bills: [newBill],
-          settlements: [],
-          settlementDurationsDays: [],
-          totalOutstanding: newBill.totalAmount,
-          createdAt: now,
-          lastBilledAt: now,
-          lastUpdated: now
-        });
+        if (idx >= 0) {
+          const entry = nextUdhaar[idx];
+          nextUdhaar[idx] = {
+            ...entry,
+            phone: customerPhone || entry.phone,
+            bills: [...entry.bills, newBill],
+            totalOutstanding: fromPaisa(toPaisa(entry.totalOutstanding) + totalPaisa),
+            lastBilledAt: now,
+            lastUpdated: now
+          };
+        } else {
+          nextUdhaar.unshift({
+            id: `khata_${Date.now()}`,
+            customerName,
+            phone: customerPhone,
+            creditLimit: null,
+            bills: [newBill],
+            settlements: [],
+            settlementDurationsDays: [],
+            totalOutstanding: absTotalRupees,
+            createdAt: now,
+            lastBilledAt: now,
+            lastUpdated: now
+          });
+        }
       }
     } else if (paymentMode === 'Cash') {
       nextCashBank.unshift({
         id: `cb_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         createdAt: now,
         account: 'Cash',
-        direction: 'in',
-        amount: newBill.totalAmount,
+        direction: txType === 'RETURN' ? 'out' : 'in',
+        amount: absTotalRupees,
         category: 'Sale',
-        description: `Bill ${billId}${customerName ? ` (${customerName})` : ''}`,
+        description: txType === 'RETURN'
+          ? `Wapas Liya Return ${billId}${customerName ? ` (${customerName})` : ''}`
+          : `Bill ${billId}${customerName ? ` (${customerName})` : ''}`,
         partyName: customerName,
         paymentMode: 'Cash',
         referenceId: billId
@@ -1482,10 +2665,12 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         id: `cb_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         createdAt: now,
         account: 'Bank',
-        direction: 'in',
-        amount: newBill.totalAmount,
+        direction: txType === 'RETURN' ? 'out' : 'in',
+        amount: absTotalRupees,
         category: 'Sale',
-        description: `Bill ${billId} via ${paymentMode}${customerName ? ` (${customerName})` : ''}`,
+        description: txType === 'RETURN'
+          ? `Wapas Liya Return ${billId} via ${paymentMode}${customerName ? ` (${customerName})` : ''}`
+          : `Bill ${billId} via ${paymentMode}${customerName ? ` (${customerName})` : ''}`,
         partyName: customerName,
         paymentMode,
         referenceId: billId
@@ -1493,6 +2678,15 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
 
     const nextBills = [newBill, ...stateRef.current.bills];
+
+    // Enqueue atomic stock deltas so concurrent sales/returns on multiple devices never overwrite each other
+    stateRef.current.catalog.forEach(p => {
+      const matchingLines = activeBillItemsWithGst.filter(l => l.productId === p.id);
+      if (matchingLines.length > 0) {
+        const qty = matchingLines.reduce((acc, l) => acc + l.qty, 0);
+        if (qty > 0) enqueueStockDelta(p.id, txType === 'RETURN' ? qty : -qty);
+      }
+    });
 
     // Commit to React state immediately
     setCatalog(nextCatalog);
@@ -1503,13 +2697,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setLastCompletedBill(newBill);
     setActiveBillItems([]);
 
-    // Sync exact fresh snapshot to Express backend right away
-    fetch('/api/bills', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newBill)
-    }).catch(() => {});
-
+    // Atomic real-time sync to backend + live SSE push to all connected devices
     syncPayloadNow({
       catalog: nextCatalog,
       bills: nextBills,
@@ -1518,9 +2706,15 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       stockLeakage: nextLeakage
     });
 
-    addToast(`Bill ${billId} saved! Stock & ledger updated.`, 'success', 'Bill Completed');
+    addToast(
+      txType === 'RETURN'
+        ? `Return ${billId} saved! Stock restocked & ${paymentMode} refunded.`
+        : `Bill ${billId} saved! Stock & ledger updated.`,
+      'success',
+      txType === 'RETURN' ? 'Return Completed' : 'Bill Completed'
+    );
     return newBill;
-  }, [activeBillItemsWithGst, addToast, syncPayloadNow]);
+  }, [activeBillItemsWithGst, addToast, enqueueStockDelta, syncPayloadNow]);
 
   // ----- CUSTOMER UDHAAR -----
   const addCustomerUdhaar = useCallback((
@@ -1533,7 +2727,8 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   ) => {
     if (!customerName.trim() || amount <= 0) return;
     const now = new Date().toISOString();
-    const charge = { id: `chg_${Date.now()}`, amount: Math.round(amount * 100) / 100, note: note || 'Credit entry', createdAt: now };
+    const cleanAmt = fromPaisa(toPaisa(amount));
+    const charge = { id: `chg_${Date.now()}`, amount: cleanAmt, note: note || 'Credit entry', createdAt: now };
 
     setUdhaarKhata(prev => {
       const idx = prev.findIndex(e => e.customerName.toLowerCase() === customerName.trim().toLowerCase());
@@ -1546,7 +2741,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           upiId: upiId || entry.upiId,
           creditLimit: creditLimit !== undefined ? creditLimit : entry.creditLimit,
           manualCharges: [charge, ...(entry.manualCharges || [])],
-          totalOutstanding: Math.round((entry.totalOutstanding + charge.amount) * 100) / 100,
+          totalOutstanding: addRupees(entry.totalOutstanding, charge.amount),
           lastBilledAt: now,
           lastUpdated: now
         };
@@ -1624,9 +2819,10 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
     const now = new Date().toISOString();
     const nowMs = Date.now();
-    const payAmt = amount !== undefined ? Math.min(target.totalOutstanding, Math.max(0, amount)) : target.totalOutstanding;
-    const settledAmt = Math.round(payAmt * 100) / 100;
-    const nextOutstanding = Math.max(0, Math.round((target.totalOutstanding - settledAmt) * 100) / 100);
+    const outstandingPaisa = toPaisa(target.totalOutstanding);
+    const requestedPaisa = amount !== undefined ? Math.min(outstandingPaisa, Math.max(0, toPaisa(amount))) : outstandingPaisa;
+    const settledAmt = fromPaisa(requestedPaisa);
+    const nextOutstanding = fromPaisa(Math.max(0, outstandingPaisa - requestedPaisa));
 
     const refDateStr = target.lastBilledAt || target.createdAt;
     const refMs = refDateStr ? new Date(refDateStr).getTime() : nowMs;
@@ -1668,13 +2864,12 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   // ----- VENDOR KHATA -----
   const recordVendorPurchase = useCallback((input: VendorPurchaseInput): VendorEntry => {
     const now = new Date().toISOString();
-    const cleanAmt = Math.round(input.amount * 100) / 100;
+    const cleanPaisa = toPaisa(input.amount);
+    const cleanAmt = fromPaisa(cleanPaisa);
     const gstRate = input.gstRate ?? 0;
-    const gstAmount = input.skipGstCredit
+    const gstAmount = input.skipGstCredit || gstRate <= 0
       ? 0
-      : gstRate > 0
-      ? Math.round((cleanAmt - cleanAmt / (1 + gstRate / 100)) * 100) / 100
-      : 0;
+      : fromPaisa(extractInclusiveGstPaisa(cleanPaisa, gstRate, input.supplyType || 'intra').gstPaisa);
     const purchaseRecord = {
       id: `vp_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
       createdAt: now,
@@ -1701,8 +2896,8 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           upiId: input.upiId || existing.upiId,
           category: input.category || existing.category,
           purchases: [purchaseRecord, ...existing.purchases],
-          totalPayable: isUdhaar ? Math.round((existing.totalPayable + cleanAmt) * 100) / 100 : existing.totalPayable,
-          totalPaid: !isUdhaar ? Math.round((existing.totalPaid + cleanAmt) * 100) / 100 : existing.totalPaid,
+          totalPayable: isUdhaar ? addRupees(existing.totalPayable, cleanAmt) : existing.totalPayable,
+          totalPaid: !isUdhaar ? addRupees(existing.totalPaid, cleanAmt) : existing.totalPaid,
           lastUpdated: now
         };
         next[idx] = updatedEntry;
@@ -1760,8 +2955,10 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     if (!target) return;
 
     const now = new Date().toISOString();
-    const paidAmt = Math.round(Math.min(target.totalPayable, Math.max(0, amount)) * 100) / 100;
-    const nextPayable = Math.max(0, Math.round((target.totalPayable - paidAmt) * 100) / 100);
+    const payablePaisa = toPaisa(target.totalPayable);
+    const paidPaisa = Math.min(payablePaisa, Math.max(0, toPaisa(amount)));
+    const paidAmt = fromPaisa(paidPaisa);
+    const nextPayable = fromPaisa(Math.max(0, payablePaisa - paidPaisa));
     const settlement = {
       id: `vstl_${Date.now()}`,
       amount: paidAmt,
@@ -1775,7 +2972,7 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       ...v,
       upiId: upiIdUsed || v.upiId,
       totalPayable: nextPayable,
-      totalPaid: Math.round((v.totalPaid + paidAmt) * 100) / 100,
+      totalPaid: addRupees(v.totalPaid, paidAmt),
       settlements: [settlement, ...v.settlements],
       lastUpdated: now
     } : v));
@@ -1911,9 +3108,127 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     return { success: true, transaction: tx };
   }, [addToast, scheduleSyncAfterMutation]);
 
+  // ----- BACKUP & RESTORE (.json with schema validation) -----
+  const exportFullBackup = useCallback((): ShopBackupPayload => {
+    const s = stateRef.current;
+    return {
+      app: 'VaniVyapar',
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      data: {
+        settings: s.settings,
+        catalog: s.catalog,
+        deletedProductIds: s.deletedProductIds,
+        bills: s.bills,
+        udhaarKhata: s.udhaarKhata,
+        vendorKhata: s.vendorKhata,
+        cashBankTransactions: s.cashBankTransactions,
+        stockLeakage: s.stockLeakage,
+        stockPurchases: s.stockPurchases,
+        walletBalance: s.walletBalance,
+        walletTransactions: s.walletTransactions,
+        merchantVocabAliases: s.merchantVocabAliases
+      }
+    };
+  }, []);
+
+  const importFullBackup = useCallback(async (rawJson: string): Promise<{ success: boolean; message: string }> => {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== 'object') {
+        return { success: false, message: 'Invalid backup file: expected JSON object.' };
+      }
+      if (parsed.app !== 'VaniVyapar' || parsed.schemaVersion !== 1 || !parsed.data || typeof parsed.data !== 'object') {
+        return { success: false, message: 'Schema mismatch: not a valid VaniVyapar v1 shop backup.' };
+      }
+      const d = parsed.data;
+      if (!d.settings || typeof d.settings !== 'object' || typeof d.settings.storeName !== 'string') {
+        return { success: false, message: 'Invalid backup schema: missing store settings.' };
+      }
+      const requiredArrays = [
+        'catalog',
+        'bills',
+        'udhaarKhata',
+        'vendorKhata',
+        'cashBankTransactions',
+        'stockPurchases'
+      ] as const;
+      for (const field of requiredArrays) {
+        if (!Array.isArray(d[field])) {
+          return { success: false, message: `Invalid backup schema: "${field}" must be a list.` };
+        }
+      }
+      if (d.merchantVocabAliases !== undefined && (typeof d.merchantVocabAliases !== 'object' || Array.isArray(d.merchantVocabAliases))) {
+        return { success: false, message: 'Invalid backup schema: "merchantVocabAliases" must be a dictionary.' };
+      }
+
+      const nextSettings: StoreSettings = { ...DEFAULT_SETTINGS, ...d.settings };
+      const nextCatalog = enrichCatalogDefaults(d.catalog);
+      const nextDeleted: string[] = Array.isArray(d.deletedProductIds) ? d.deletedProductIds : [];
+      const nextBills: Bill[] = d.bills;
+      const nextUdhaar: UdhaarEntry[] = d.udhaarKhata;
+      const nextVendors: VendorEntry[] = d.vendorKhata;
+      const nextCashBank: CashBankTransaction[] = d.cashBankTransactions;
+      const nextLeakage: StockLeakageRecord[] = Array.isArray(d.stockLeakage) ? d.stockLeakage : [];
+      const nextPurchases: StockPurchaseRecord[] = d.stockPurchases;
+      const nextWalletBal = typeof d.walletBalance === 'number' && Number.isFinite(d.walletBalance) ? d.walletBalance : 0;
+      const nextWalletTxns: WalletTransaction[] = Array.isArray(d.walletTransactions) ? d.walletTransactions : [];
+      const nextAliases: Record<string, string> = d.merchantVocabAliases || {};
+
+      mutationVersionRef.current += 1;
+      processedIdempotencyKeysRef.current = new Set(
+        nextBills.map(b => b.idempotencyKey).filter((k): k is string => Boolean(k))
+      );
+
+      setSettings(nextSettings);
+      setCatalog(nextCatalog);
+      setDeletedProductIds(nextDeleted);
+      setBills(nextBills);
+      setUdhaarKhata(nextUdhaar);
+      setVendorKhata(nextVendors);
+      setCashBankTransactions(nextCashBank);
+      setStockLeakage(nextLeakage);
+      setStockPurchases(nextPurchases);
+      setWalletBalance(nextWalletBal);
+      setWalletTransactions(nextWalletTxns);
+      setMerchantVocabAliases(nextAliases);
+      setActiveBillItems([]);
+      setLastCompletedBill(null);
+
+      await Promise.all([
+        idbSet(STORAGE_KEY_SETTINGS, nextSettings),
+        idbSet(STORAGE_KEY_CATALOG, nextCatalog),
+        idbSet(STORAGE_KEY_DELETED, nextDeleted),
+        idbSet(STORAGE_KEY_BILLS, nextBills),
+        idbSet(STORAGE_KEY_UDHAAR, nextUdhaar),
+        idbSet(STORAGE_KEY_VENDORS, nextVendors),
+        idbSet(STORAGE_KEY_CASHBANK, nextCashBank),
+        idbSet(STORAGE_KEY_LEAKAGE, nextLeakage),
+        idbSet(STORAGE_KEY_STOCK_PURCHASES, nextPurchases),
+        idbSet(STORAGE_KEY_WALLET_BALANCE, nextWalletBal),
+        idbSet(STORAGE_KEY_WALLET_TXNS, nextWalletTxns),
+        idbSet(STORAGE_KEY_ALIASES, nextAliases)
+      ]);
+
+      addToast(
+        `Restored ${nextCatalog.length} SKUs, ${nextBills.length} bills & ${nextUdhaar.length} Udhaar accounts!`,
+        'success',
+        'Backup Restored'
+      );
+      scheduleSyncAfterMutation();
+      return {
+        success: true,
+        message: `Restored ${nextCatalog.length} products, ${nextBills.length} bills, and ${nextUdhaar.length} Udhaar entries.`
+      };
+    } catch {
+      return { success: false, message: 'Failed to parse backup JSON file.' };
+    }
+  }, [addToast, scheduleSyncAfterMutation]);
+
   // ----- RESET -----
   const resetAllData = useCallback(() => {
     mutationVersionRef.current += 1;
+    processedIdempotencyKeysRef.current.clear();
     setCatalog(DEFAULT_CATALOG);
     setDeletedProductIds([]);
     setBills(DEFAULT_BILLS);
@@ -1926,16 +3241,24 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setStockPurchases([]);
     setWalletBalance(0);
     setWalletTransactions([]);
-    localStorage.removeItem(STORAGE_KEY_CATALOG);
-    localStorage.removeItem(STORAGE_KEY_DELETED);
-    localStorage.removeItem(STORAGE_KEY_BILLS);
-    localStorage.removeItem(STORAGE_KEY_UDHAAR);
-    localStorage.removeItem(STORAGE_KEY_VENDORS);
-    localStorage.removeItem(STORAGE_KEY_CASHBANK);
-    localStorage.removeItem(STORAGE_KEY_LEAKAGE);
-    localStorage.removeItem(STORAGE_KEY_STOCK_PURCHASES);
-    localStorage.removeItem(STORAGE_KEY_WALLET_BALANCE);
-    localStorage.removeItem(STORAGE_KEY_WALLET_TXNS);
+    setMerchantVocabAliases({});
+    const keysToClear = [
+      STORAGE_KEY_CATALOG,
+      STORAGE_KEY_DELETED,
+      STORAGE_KEY_BILLS,
+      STORAGE_KEY_UDHAAR,
+      STORAGE_KEY_VENDORS,
+      STORAGE_KEY_CASHBANK,
+      STORAGE_KEY_LEAKAGE,
+      STORAGE_KEY_STOCK_PURCHASES,
+      STORAGE_KEY_WALLET_BALANCE,
+      STORAGE_KEY_WALLET_TXNS,
+      STORAGE_KEY_ALIASES
+    ];
+    keysToClear.forEach(k => {
+      idbRemove(k);
+      try { localStorage.removeItem(k); } catch {}
+    });
     fetch('/api/reset', { method: 'POST' }).catch(() => {});
     addToast('Store reset to clean demo state', 'info');
   }, [addToast]);
@@ -1944,9 +3267,15 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     <StoreContext.Provider
       value={{
         authUser,
+        savedAccounts,
         signIn,
+        signInWithGoogle,
         signUp,
         signOut,
+        requestSignOut,
+        switchAccount,
+        removeSavedAccount,
+        openAddAccountLogin,
         selectPlan,
         completeOnboarding,
         isSettingsOpen,
@@ -1955,6 +3284,10 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         setPackagesOpen,
         isShopCardOpen,
         setShopCardOpen,
+        isAccountSwitcherOpen,
+        setAccountSwitcherOpen,
+        isSignOutReminderOpen,
+        setSignOutReminderOpen,
         locale,
         language,
         settings,
@@ -1966,11 +3299,18 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         toggleTheme,
         syncStatus,
         syncErrorMessage,
+        liveConnectedDevices,
         triggerManualSync,
+        storageEngine,
+        storageReady,
+        merchantVocabAliases,
+        saveMerchantVocabAlias,
+        removeMerchantVocabAlias,
         catalog,
         createOrUpdateProduct,
         deleteProduct,
         bulkUpdateCatalog,
+        switchCatalogToCategory,
         adjustStockStepper,
         applyRestock,
         deductStock,
@@ -1979,6 +3319,8 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         addItemToBill,
         addCustomItemToBill,
         updateBillItemQty,
+        swapBillItemSku,
+        resolveBillItemFlag,
         removeBillItem,
         clearActiveBill,
         billSubtotal,
@@ -1991,6 +3333,8 @@ export const StoreProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         lastCompletedBill,
         setLastCompletedBill,
         resetAllData,
+        exportFullBackup,
+        importFullBackup,
         udhaarKhata,
         addCustomerUdhaar,
         updateCustomerCreditLimit,

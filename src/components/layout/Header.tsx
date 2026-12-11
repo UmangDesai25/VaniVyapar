@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../../context/StoreContext';
 import {
-  RefreshCw, Store, Settings, AlertTriangle, Sun, Moon, Globe, ChevronDown, CreditCard, Download, X
+  RefreshCw, Settings, Sun, Moon, Globe, ChevronDown, CreditCard, Download, X, Users, Database, Mic, MicOff
 } from 'lucide-react';
-import { isSpeechSupported } from '../../services/speechAdapter';
+import { subscribeSpeechStatus, getSpeechStatusSnapshot, SpeechStatusSnapshot } from '../../services/speechAdapter';
 import { INDIAN_LANGUAGES, getLanguageMeta } from '../../i18n/translations';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -17,11 +17,14 @@ export const Header: React.FC = () => {
     setLocale,
     setSecondaryLocale,
     syncStatus,
+    liveConnectedDevices,
     triggerManualSync,
     syncErrorMessage,
+    storageEngine,
     settings,
     setSettingsOpen,
     setShopCardOpen,
+    setAccountSwitcherOpen,
     toggleTheme,
     authUser,
     t
@@ -32,6 +35,7 @@ export const Header: React.FC = () => {
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatusSnapshot>(() => getSpeechStatusSnapshot());
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalone, setIsStandalone] = useState(false);
   const [installDismissed, setInstallDismissed] = useState(() => {
@@ -64,12 +68,14 @@ export const Header: React.FC = () => {
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
+    const unsubSpeech = subscribeSpeechStatus(snap => setSpeechStatus(snap));
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
+      unsubSpeech();
     };
   }, []);
 
@@ -109,30 +115,26 @@ export const Header: React.FC = () => {
     }
   };
 
-  const speechOk = isSpeechSupported();
+  const voiceMicOnline = isOnline && speechStatus.isOnline && !speechStatus.hasNetworkError;
 
   return (
-    <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur-md border-b border-line">
-      {!speechOk && (
-        <div className="bg-amber-500/10 border-b border-amber-500/25 px-4 py-1.5 flex items-center justify-center gap-2 text-[11px] text-amber-700 dark:text-amber-300">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>Live browser speech recognition works best in Chrome/Edge. Typed input and product taps remain active.</span>
-        </div>
-      )}
-
-      <div className="px-4 py-2.5">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2">
-          {/* Brand & Active Shop */}
+    <header className="sticky top-0 z-40 w-full bg-surface/90 backdrop-blur-md border-b border-line">
+      <div className="px-3 sm:px-5 py-2.5">
+        <div className="w-full flex items-center justify-between gap-3">
+          {/* Brand & Active Shop — Anchored Far Left */}
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-calm-600 text-white flex items-center justify-center shrink-0 shadow-calm">
-              <Store className="w-5 h-5" />
-            </div>
+            <img
+              src="/logo-mark.png"
+              alt="VaniVyapar Logo"
+              data-testid="header-brand-logo"
+              className="w-10 h-10 rounded-xl object-contain border border-line bg-white p-0.5 shrink-0 shadow-calm"
+            />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-ink truncate">
                   {settings.storeName || 'VaniVyapar'}
                 </h1>
-                <span className="hidden sm:inline-block text-[10px] font-semibold bg-calm-50 dark:bg-calm-800/30 text-calm-700 dark:text-calm-200 px-2 py-0.5 rounded-full border border-calm-200 dark:border-calm-700/50 truncate">
+                <span className="hidden md:inline-block text-[10px] font-semibold bg-calm-50 dark:bg-calm-800/30 text-calm-700 dark:text-calm-200 px-2 py-0.5 rounded-full border border-calm-200 dark:border-calm-700/50 truncate">
                   {settings.shopCategory}
                 </span>
               </div>
@@ -144,30 +146,51 @@ export const Header: React.FC = () => {
 
           {/* Right Controls */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Live Offline-First / Connectivity Status Pill */}
-            <div
-              data-testid="connectivity-status-pill"
-              title={isOnline ? 'Offline Ready • Saved Locally' : 'Offline Mode • Billing & Khata Active'}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                isOnline
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-amber-500/10 border-amber-500/35 text-amber-700 dark:text-amber-300'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  isOnline ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
+            {/* Truthful Dual Offline-Status Badges */}
+            <div className="flex items-center gap-1.5">
+              {/* Badge 1: Ledger & Cart backed by IndexedDB */}
+              <div
+                data-testid="ledger-offline-badge"
+                title={`Ledger, Stock & Cart saved locally in ${storageEngine} — 100% offline safe`}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 whitespace-nowrap"
+              >
+                <Database className="w-3 h-3 shrink-0" />
+                <span className="hidden xl:inline">Ledger &amp; Cart: Offline Safe</span>
+                <span className="hidden sm:inline xl:hidden">Ledger: Safe</span>
+                <span className="sm:hidden">Safe</span>
+              </div>
+
+              {/* Badge 2: Voice Mic live online/error state */}
+              <div
+                data-testid="voice-mic-status-badge"
+                title={
+                  voiceMicOnline
+                    ? speechStatus.hasSttApiKey
+                      ? 'Voice Mic online with configured Speech API'
+                      : 'Online — configure VITE_STT_API_KEY in .env or use Tap Staples'
+                    : 'Internet/Speech unavailable — use Top 12 Tap Staples or typed input'
+                }
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  voiceMicOnline
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/10 border-amber-500/40 text-amber-700 dark:text-amber-300'
                 }`}
-              />
-              <span className="hidden lg:inline">
-                {isOnline ? 'Offline Ready • Saved Locally' : 'Offline Mode • Billing & Khata Active'}
-              </span>
-              <span className="hidden sm:inline lg:hidden">
-                {isOnline ? 'Offline Ready' : 'Offline Mode'}
-              </span>
-              <span className="sm:hidden">
-                {isOnline ? 'Ready' : 'Offline'}
-              </span>
+              >
+                {voiceMicOnline ? (
+                  <Mic className="w-3 h-3 shrink-0" />
+                ) : (
+                  <MicOff className="w-3 h-3 shrink-0 text-amber-600" />
+                )}
+                <span className="hidden xl:inline">
+                  {voiceMicOnline ? 'Voice Mic: Online' : 'Voice Mic: Offline — Use Tap Staples'}
+                </span>
+                <span className="hidden sm:inline xl:hidden">
+                  {voiceMicOnline ? 'Mic: Online' : 'Mic: Offline'}
+                </span>
+                <span className="sm:hidden">
+                  {voiceMicOnline ? 'Mic On' : 'Tap Mode'}
+                </span>
+              </div>
             </div>
 
             {/* Custom Dismissible PWA Install Pill */}
@@ -304,13 +327,17 @@ export const Header: React.FC = () => {
                 title="Cloud Sync Status"
               >
                 <span className={`w-2 h-2 rounded-full ${getSyncColor()}`} />
-                <span className="hidden sm:inline">{getSyncLabel()}</span>
+                <span className="hidden sm:inline">
+                  {syncStatus === 'synced' && liveConnectedDevices > 1
+                    ? `Live • ${liveConnectedDevices}`
+                    : getSyncLabel()}
+                </span>
               </button>
 
               {showSyncInfo && (
                 <div className="absolute right-0 mt-2 w-64 bg-surface border border-line rounded-2xl p-3.5 shadow-calm-lg z-50 text-xs">
                   <div className="flex items-center justify-between pb-2 border-b border-line">
-                    <span className="font-bold text-ink">Sync Status</span>
+                    <span className="font-bold text-ink">Real-Time Sync</span>
                     <div className="flex items-center gap-1.5">
                       <span className={`w-2 h-2 rounded-full ${getSyncColor()}`} />
                       <span className="text-[11px] font-mono text-ink-muted">{getSyncLabel()}</span>
@@ -318,7 +345,7 @@ export const Header: React.FC = () => {
                   </div>
                   <p className="text-ink-secondary mt-2 text-[11px] leading-relaxed">
                     {syncStatus === 'synced'
-                      ? 'All bills, stock, khata & cashbook records are synced.'
+                      ? `Live on "${settings.shopSyncId || 'default-shop'}" (${liveConnectedDevices} active ${liveConnectedDevices === 1 ? 'device' : 'devices'}). Stock, bills & khata update in real time.`
                       : syncStatus === 'syncing'
                       ? 'Syncing changes...'
                       : `Offline local-first storage active. ${syncErrorMessage || ''}`}
@@ -339,6 +366,18 @@ export const Header: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {/* Change Account shortcut */}
+            <button
+              type="button"
+              data-testid="header-change-account-btn"
+              onClick={() => setAccountSwitcherOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-surface-subtle hover:bg-surface-muted text-ink-secondary hover:text-ink border border-line transition-colors text-[11px] font-semibold"
+              title="Change Account / Switch Shop"
+            >
+              <Users className="w-3.5 h-3.5 text-calm-600" />
+              <span className="hidden md:inline">Change Account</span>
+            </button>
 
             {/* Digital Shop Card shortcut */}
             <button

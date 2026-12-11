@@ -1,18 +1,19 @@
 import React, { useState } from 'react';
 import { useStore } from '../../context/StoreContext';
 import {
-  Store, Smartphone, Lock, User, Mail, ArrowRight, ShieldCheck,
+  Smartphone, Lock, User, Mail, ArrowRight, ShieldCheck,
   Mic, BookOpen, TrendingUp, Sun, Moon, Sparkles
 } from 'lucide-react';
 
 export const AuthPage: React.FC = () => {
-  const { signIn, signUp, settings, toggleTheme } = useStore();
+  const { signIn, signInWithGoogle, signUp, savedAccounts, switchAccount, settings, toggleTheme } = useStore();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [name, setName] = useState('');
   const [phoneOrEmail, setPhoneOrEmail] = useState('');
   const [email, setEmail] = useState('');
   const [pin, setPin] = useState('');
   const [otpSent, setOtpSent] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -50,6 +51,27 @@ export const AuthPage: React.FC = () => {
     signIn('9876543210', 'Ramesh Sharma');
   };
 
+  const handleGoogleLogin = async () => {
+    setError('');
+    setGoogleLoading(true);
+    try {
+      await signInWithGoogle();
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user') {
+        setError('Google sign-in popup was closed before completing.');
+      } else if (code === 'auth/operation-not-allowed') {
+        setError('Enable Google Sign-In in Firebase Console → Authentication → Sign-in method first.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError('Add this domain (e.g. localhost) in Firebase Console → Authentication → Settings → Authorized domains.');
+      } else {
+        setError(err?.message || 'Google sign-in failed. Check internet connection or use PIN / Demo login.');
+      }
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-canvas text-ink flex flex-col justify-center px-4 py-8 relative">
       {/* Top Calm Theme Toggle */}
@@ -64,9 +86,11 @@ export const AuthPage: React.FC = () => {
       <div className="w-full max-w-md mx-auto">
         {/* Brand Header */}
         <div className="text-center mb-7">
-          <div className="w-14 h-14 rounded-2xl bg-calm-600 text-white flex items-center justify-center mx-auto mb-3.5 shadow-calm-md">
-            <Store className="w-7 h-7" />
-          </div>
+          <img
+            src="/logo.png"
+            alt="VaniVyapar"
+            className="w-24 h-24 rounded-2xl object-cover mx-auto mb-3.5 shadow-calm-md border border-line bg-white"
+          />
           <h1 className="text-2xl font-extrabold tracking-tight text-ink">
             Vani<span className="text-calm-600">Vyapar</span>
           </h1>
@@ -205,8 +229,20 @@ export const AuthPage: React.FC = () => {
             </button>
           </form>
 
-          {/* Divider & Quick Demo */}
-          <div className="mt-5 pt-5 border-t border-line">
+          {/* Divider & Google / Quick Demo */}
+          <div className="mt-5 pt-5 border-t border-line space-y-2.5">
+            <button
+              type="button"
+              data-testid="auth-google-button"
+              disabled={googleLoading}
+              onClick={handleGoogleLogin}
+              className="w-full py-2.5 rounded-xl bg-surface hover:bg-surface-subtle border border-line text-ink text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.9 3.5 14.7 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12S6.8 21.5 12 21.5c6.9 0 9.1-4.8 9.1-7.3 0-.5-.1-.9-.1-1.3H12z" />
+              </svg>
+              <span>{googleLoading ? 'Connecting to Google...' : 'Continue with Google'}</span>
+            </button>
             <button
               type="button"
               data-testid="auth-demo-button"
@@ -219,7 +255,37 @@ export const AuthPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Calm Highlights */}
+          {/* Saved Shop Accounts (1-Tap Switch — preserves each shop's category & Udhaar) */}
+          {savedAccounts.length > 0 && (
+            <div className="mt-5 pt-4 border-t border-line space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                Saved Shop Accounts (1-Tap Switch)
+              </p>
+              <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                {savedAccounts.map(acct => (
+                  <button
+                    key={acct.accountKey}
+                    type="button"
+                    data-testid={`auth-saved-account-${acct.accountKey}`}
+                    onClick={() => switchAccount(acct.accountKey)}
+                    className="w-full p-2.5 rounded-xl bg-surface-subtle hover:bg-surface-muted border border-line flex items-center justify-between gap-2 text-left transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-ink truncate">
+                        {acct.storeName || acct.authUser.name}
+                      </p>
+                      <p className="text-[10px] text-ink-muted truncate">
+                        {acct.authUser.email || acct.authUser.phone} · {acct.shopCategory}
+                      </p>
+                    </div>
+                    <ArrowRight className="w-3.5 h-3.5 text-calm-600 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Calm Highlights */}
         <div className="grid grid-cols-3 gap-2.5 mt-6 text-center">
           <div className="p-3 rounded-2xl bg-surface border border-line">
             <Mic className="w-4 h-4 text-calm-600 mx-auto mb-1" />

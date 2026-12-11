@@ -1,15 +1,25 @@
 import React, { useState } from 'react';
 import { QuickCalculator } from '../common/QuickCalculator';
-import { Plus, Minus, Calculator, PlusCircle, AlertTriangle, X } from 'lucide-react';
+import { Plus, Minus, Calculator, PlusCircle, AlertTriangle, X, Tag } from 'lucide-react';
 import { formatINR } from '../../utils/currency';
 import { STANDARD_GST_RATES, suggestGstForProduct } from '../../utils/gstRates';
+import { formatTagId } from '../../utils/tagUtils';
 
 interface UnknownItemCardProps {
   productName: string;
   initialQty: number;
   unit?: string;
   barcode?: string;
-  onAddAndSave: (name: string, price: number, qty: number, gstRate?: number, unit?: string, barcode?: string) => void;
+  onAddAndSave: (
+    name: string,
+    price: number,
+    qty: number,
+    gstRate?: number,
+    unit?: string,
+    barcode?: string,
+    brand?: string,
+    tagId?: string
+  ) => void;
   onCancel: () => void;
 }
 
@@ -23,6 +33,8 @@ export const UnknownItemCard: React.FC<UnknownItemCardProps> = ({
 }) => {
   const suggestedGst = suggestGstForProduct(productName);
   const [itemName, setItemName] = useState<string>(productName);
+  const [brand, setBrand] = useState<string>('');
+  const [tagId, setTagId] = useState<string>('');
   const [price, setPrice] = useState<string>('20');
   const [qty, setQty] = useState<number>(initialQty > 0 ? initialQty : 1);
   const [gstRate, setGstRate] = useState<number>(suggestedGst.gstRate);
@@ -34,7 +46,16 @@ export const UnknownItemCard: React.FC<UnknownItemCardProps> = ({
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (numPrice <= 0 || !itemName.trim()) return;
-    onAddAndSave(itemName.trim(), numPrice, qty, gstRate, unit, barcode);
+    onAddAndSave(
+      itemName.trim(),
+      numPrice,
+      qty,
+      gstRate,
+      unit,
+      barcode,
+      brand.trim() || undefined,
+      formatTagId(tagId) || undefined
+    );
   };
 
   return (
@@ -76,6 +97,34 @@ export const UnknownItemCard: React.FC<UnknownItemCardProps> = ({
       </p>
 
       <form onSubmit={handleSubmit} className="space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[11px] font-semibold text-ink-secondary mb-1">
+              Brand Name (Opt)
+            </label>
+            <input
+              type="text"
+              value={brand}
+              onChange={e => setBrand(e.target.value)}
+              placeholder="e.g. Raymond / Amul"
+              className="w-full px-3 py-2 bg-surface-subtle border border-line focus:border-calm-600 rounded-xl text-xs text-ink outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-ink-secondary mb-1 flex items-center gap-1">
+              <Tag className="w-3 h-3 text-calm-600" />
+              Tag ID (Opt · Auto if blank)
+            </label>
+            <input
+              type="text"
+              value={tagId}
+              onChange={e => setTagId(formatTagId(e.target.value))}
+              placeholder="e.g. RAY1"
+              className="w-full px-3 py-2 bg-surface-subtle border border-line focus:border-calm-600 rounded-xl text-xs font-mono font-bold uppercase text-ink outline-none"
+            />
+          </div>
+        </div>
+
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="block text-[11px] font-semibold text-ink-secondary mb-1">

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Bill } from '../../types';
 import { useStore } from '../../context/StoreContext';
 import { formatINR } from '../../utils/currency';
+import { fromPaisa, toPaisa } from '../../utils/moneyMath';
 import {
   generateWhatsAppText,
   getWhatsAppShareUrl,
@@ -124,8 +125,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ bill, onClose }) => 
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-600">Payment:</span>
-                <span className="font-bold">{bill.paymentMode || 'Cash'}</span>
+                <span className="font-bold">
+                  {bill.paymentMode || 'Cash'}
+                  {bill.upiPaymentStatus === 'MERCHANT_CONFIRMED' ? ' (Verified)' : ''}
+                </span>
               </div>
+              {bill.transactionType === 'RETURN' && (
+                <div className="flex justify-between">
+                  <span className="text-rose-700 font-bold">Type:</span>
+                  <span className="font-bold text-rose-700">RETURN / WAPAS LIYA</span>
+                </div>
+              )}
               {bill.customerName && (
                 <div className="flex justify-between">
                   <span className="text-slate-600">Customer:</span>
@@ -146,6 +156,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ bill, onClose }) => 
                   <div key={idx} className="flex justify-between pt-1 text-[11px]">
                     <span className="w-1/2 font-sans font-medium truncate pr-1">
                       {item.name}
+                      {item.brand && <span className="text-[9px] text-slate-500 ml-1">({item.brand})</span>}
+                      {item.tagId && <span className="text-[9px] font-mono text-slate-500 ml-1">[{item.tagId}]</span>}
                       {typeof item.gstRate === 'number' && item.gstRate > 0 && (
                         <span className="text-[9px] text-slate-500 ml-1">({item.gstRate}% GST)</span>
                       )}
@@ -159,26 +171,26 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ bill, onClose }) => 
             </div>
 
             <div className="pt-3 border-t-2 border-dashed border-slate-300 space-y-1">
-              {bill.gstAmount && bill.gstAmount > 0 ? (
+              {bill.gstAmount && Math.abs(bill.gstAmount) > 0 ? (
                 <>
                   <div className="flex justify-between text-[11px] text-slate-600">
                     <span>Taxable Subtotal</span>
-                    <span>{formatINR(bill.subtotalAmount ?? bill.totalAmount - bill.gstAmount)}</span>
+                    <span>{formatINR(bill.subtotalAmount ?? fromPaisa(toPaisa(bill.totalAmount) - toPaisa(bill.gstAmount)))}</span>
                   </div>
                   {bill.supplyType === 'inter' ? (
                     <div className="flex justify-between text-[11px] text-slate-600">
                       <span>IGST</span>
-                      <span>{formatINR(bill.gstAmount)}</span>
+                      <span>{formatINR(bill.igstAmount ?? bill.gstAmount)}</span>
                     </div>
                   ) : (
                     <>
                       <div className="flex justify-between text-[11px] text-slate-600">
                         <span>CGST</span>
-                        <span>{formatINR(bill.gstAmount / 2)}</span>
+                        <span>{formatINR(bill.cgstAmount ?? fromPaisa(Math.floor(toPaisa(bill.gstAmount) / 2)))}</span>
                       </div>
                       <div className="flex justify-between text-[11px] text-slate-600">
                         <span>SGST</span>
-                        <span>{formatINR(bill.gstAmount / 2)}</span>
+                        <span>{formatINR(bill.sgstAmount ?? fromPaisa(toPaisa(bill.gstAmount) - Math.floor(toPaisa(bill.gstAmount) / 2)))}</span>
                       </div>
                     </>
                   )}

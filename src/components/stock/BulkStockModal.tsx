@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { parseRestockCommand } from '../../utils/nlpParser';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 import { Layers, CheckCircle2, AlertCircle, X, Play, RefreshCw } from 'lucide-react';
 
 interface BulkStockModalProps {
@@ -15,13 +16,17 @@ interface BulkLineResult {
 }
 
 export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose }) => {
-  const { applyRestock, deductStock, addToast } = useStore();
+  const { applyRestock, deductStock, addToast, settings } = useStore();
+  const sampleText = getCategoryExamples(settings.shopCategory).bulkStockSample;
 
-  const [text, setText] = useState<string>(
-    "Bought 15 Ballpens for 75 rupees\nBought 5 ballpens\nDamaged 2 Maggi"
-  );
+  const [text, setText] = useState<string>(sampleText);
   const [results, setResults] = useState<BulkLineResult[] | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+
+  useEffect(() => {
+    setText(getCategoryExamples(settings.shopCategory).bulkStockSample);
+    setResults(null);
+  }, [settings.shopCategory, isOpen]);
 
   if (!isOpen) return null;
 
@@ -97,7 +102,7 @@ export const BulkStockModal: React.FC<BulkStockModalProps> = ({ isOpen, onClose 
               rows={6}
               value={text}
               onChange={e => setText(e.target.value)}
-              placeholder="Bought 15 Ballpens for 75 rupees&#10;Bought 5 ballpens&#10;Damaged 2 Maggi"
+              placeholder={sampleText}
               className="w-full p-3 rounded-2xl bg-surface-subtle border border-line focus:border-calm-600 text-sm text-ink font-mono placeholder-ink-muted outline-none leading-relaxed resize-none"
             />
           </div>

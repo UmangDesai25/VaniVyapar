@@ -1,8 +1,9 @@
 import { Product, ParsedBillingCommand, Locale } from '../types';
 import { findBestProductMatch, normalizeText } from './fuzzyMatch';
+import { normalizeTagLookup } from './tagUtils';
 
 // ============================================================
-// Extended Number Word Maps — Hindi + Gujarati + English
+// Extended Number Word Maps — Kathiawadi Gujarati + Hindi + English
 // ============================================================
 const NUMBER_MAP: Record<string, number> = {
   // English
@@ -10,7 +11,8 @@ const NUMBER_MAP: Record<string, number> = {
   'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
   'eleven': 11, 'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15,
   'sixteen': 16, 'seventeen': 17, 'eighteen': 18, 'nineteen': 19, 'twenty': 20,
-  'twenty-five': 25, 'thirty': 30, 'forty': 40, 'fifty': 50, 'hundred': 100,
+  'twenty-five': 25, 'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60,
+  'seventy': 70, 'eighty': 80, 'ninety': 90, 'hundred': 100,
   'half': 0.5, 'quarter': 0.25, 'dozen': 12,
 
   // Hindi
@@ -19,15 +21,25 @@ const NUMBER_MAP: Record<string, number> = {
   'saat': 7, 'sat': 7, 'aath': 8, 'ath': 8, 'nau': 9, 'das': 10,
   'gyarah': 11, 'barah': 12, 'terah': 13, 'choudah': 14, 'pandrah': 15,
   'solah': 16, 'satrah': 17, 'atharah': 18, 'unnees': 19, 'bees': 20,
-  'pachees': 25, 'tees': 30, 'chalis': 40, 'pachas': 50, 'sau': 100,
+  'pachees': 25, 'tees': 30, 'chalis': 40, 'pachas': 50, 'saath': 60,
+  'sattar': 70, 'assi': 80, 'nabbe': 90, 'sau': 100,
   'aadha': 0.5, 'adha': 0.5, 'paav': 0.25, 'pao': 0.25, 'pav': 0.25,
-  'sava': 1.25, 'dedh': 1.5, 'dhai': 2.5, 'paune': 0.75,
+  'sava': 1.25, 'dedh': 1.5, 'dhai': 2.5, 'paune': 0.75, 'pauna': 0.75,
 
-  // Gujarati
-  'ek\u0aa1': 1, 'be': 2, 'tran': 3, 'char_gu': 4,
-  '\u0a8f\u0a95': 1, '\u0aac\u0ac7': 2, '\u0aa4\u0acd\u0ab0\u0aa3': 3, '\u0a9a\u0abe\u0ab0': 4, '\u0aaa\u0abe\u0a82\u0a9a': 5,
-  '\u0a9b': 6, '\u0ab8\u0abe\u0aa4': 7, '\u0a86\u0a9e': 8, '\u0aa8\u0ab5': 9, '\u0aa6\u0ab8': 10,
-  '\u0a85\u0aa1\u0aa7\u0acb': 0.5, '\u0a85\u0aa2\u0ac0': 2.5, '\u0aaa\u0abe': 0.25, '\u0ab8\u0ab5\u0abe': 1.25, '\u0aa6\u0acb\u0aa2': 1.5,
+  // Kathiawadi & Standard Gujarati (Romanized + Gujarati Script)
+  'ekad': 1, 'be': 2, 'tran': 3, 'chha': 6, 'nav': 9,
+  'pandar': 15, 'vees': 20, 'tris': 30, 'chalis_gu': 40, 'pachas_gu': 50,
+  'adho': 0.5, 'ardho': 0.5, 'ardhu': 0.5, 'aadhu': 0.5,
+  'pa': 0.25, 'pauno': 0.75, 'pono': 0.75, 'ponu': 0.75, 'pona': 0.75,
+  'dodh': 1.5, 'adhi': 2.5,
+  'એક': 1, 'બે': 2, 'ત્રણ': 3, 'ચાર': 4, 'પાંચ': 5,
+  'છ': 6, 'સાત': 7, 'આઠ': 8, 'નવ': 9, 'દસ': 10,
+  'અગિયાર': 11, 'બાર': 12, 'તેર': 13, 'ચૌદ': 14, 'પંદર': 15,
+  'સોળ': 16, 'સત્તર': 17, 'અઢાર': 18, 'ઓગણીસ': 19, 'વીસ': 20,
+  'પચીસ': 25, 'ત્રીસ': 30, 'ચાલીસ': 40, 'પચાસ': 50, 'સો': 100,
+  'અડધો': 0.5, 'અડધું': 0.5, 'અડધી': 0.5,
+  'પા': 0.25, 'પોણો': 0.75, 'પોણું': 0.75, 'પોણી': 0.75, 'પોણા': 0.75,
+  'સવા': 1.25, 'દોઢ': 1.5, 'અઢી': 2.5,
 };
 
 // Lookalike ambiguous number pairs (phonetically similar in Indian languages)
@@ -36,7 +48,7 @@ const LOOKALIKE_PAIRS: Array<[number, number]> = [
   [16, 60], [17, 70], [18, 80], [19, 90],
 ];
 
-function isLookalikeAmbiguous(n: number): [number, number] | null {
+export function isLookalikeAmbiguous(n: number): [number, number] | null {
   for (const pair of LOOKALIKE_PAIRS) {
     if (pair[0] === n || pair[1] === n) return pair;
   }
@@ -47,19 +59,30 @@ function isLookalikeAmbiguous(n: number): [number, number] | null {
 // Unit Normalization (Loose Weights, Volumes & Regional Packs)
 // ============================================================
 const UNIT_MAP: Record<string, string> = {
-  'kg': 'kg', 'kilo': 'kg', 'kilos': 'kg', 'kgs': 'kg', 'kilogram': 'kg', 'kilograms': 'kg', 'किलो': 'kg',
-  'gram': 'gm', 'grams': 'gm', 'gm': 'gm', 'gms': 'gm', 'g': 'gm', 'ग्राम': 'gm',
-  'liter': 'L', 'litre': 'L', 'liters': 'L', 'litres': 'L', 'ltr': 'L', 'ltrs': 'L', 'l': 'L', 'लीटर': 'L',
+  'kg': 'kg', 'kilo': 'kg', 'kilos': 'kg', 'kgs': 'kg', 'kilogram': 'kg', 'kilograms': 'kg',
+  'किलो': 'kg', 'કિલો': 'kg', 'કિલોગ્રામ': 'kg',
+  'gram': 'gm', 'grams': 'gm', 'gm': 'gm', 'gms': 'gm', 'g': 'gm',
+  'ग्राम': 'gm', 'ગ્રામ': 'gm',
+  'liter': 'L', 'litre': 'L', 'liters': 'L', 'litres': 'L', 'ltr': 'L', 'ltrs': 'L', 'l': 'L',
+  'लीटर': 'L', 'લિટર': 'L', 'લીટર': 'L',
   'ml': 'ml', 'milliliter': 'ml', 'millilitre': 'ml', 'milliliters': 'ml', 'millilitres': 'ml',
-  'dozen': 'dz', 'darjan': 'dz', 'dz': 'dz', 'दर्जन': 'dz',
-  'peti': 'peti', 'carton': 'peti', 'crate': 'peti', 'case': 'peti', 'पेटी': 'peti',
-  'bora': 'bora', 'bori': 'bora', 'katta': 'bora',
-  'packet': 'pkt', 'packets': 'pkt', 'pkt': 'pkt', 'pkts': 'pkt',
-  'piece': 'pcs', 'pieces': 'pcs', 'pcs': 'pcs', 'pc': 'pcs',
-  'box': 'box', 'dabba': 'box', 'bottle': 'btl', 'btl': 'btl', 'pouch': 'pouch', 'can': 'can',
-  // Gujarati / Hindi units
-  'kilo_gu': 'kg', '\u0ab5\u0abe\u0aa1\u0a95\u0ac0': 'pkt',
+  'મિલી': 'ml', 'मिली': 'ml',
+  'dozen': 'dz', 'darjan': 'dz', 'dz': 'dz', 'दर्जन': 'dz', 'ડઝન': 'dz',
+  'peti': 'peti', 'carton': 'peti', 'crate': 'peti', 'case': 'peti', 'पेटी': 'peti', 'પેટી': 'peti',
+  'bora': 'bora', 'bori': 'bora', 'katta': 'bora', 'બોરી': 'bora',
+  'packet': 'pkt', 'packets': 'pkt', 'pkt': 'pkt', 'pkts': 'pkt', 'પડીકું': 'pkt', 'પેકેટ': 'pkt',
+  'piece': 'pcs', 'pieces': 'pcs', 'pcs': 'pcs', 'pc': 'pcs', 'નંગ': 'pcs',
+  'box': 'box', 'dabba': 'box', 'ડબ્બો': 'box', 'bottle': 'btl', 'btl': 'btl', 'pouch': 'pouch', 'can': 'can',
+  'વાડકી': 'pkt',
 };
+
+function normalizeIndicDigits(text: string): string {
+  const gujaratiZero = 0x0ae6;
+  const devanagariZero = 0x0966;
+  return text
+    .replace(/[\u0AE6-\u0AEF]/g, ch => String(ch.charCodeAt(0) - gujaratiZero))
+    .replace(/[\u0966-\u096F]/g, ch => String(ch.charCodeAt(0) - devanagariZero));
+}
 
 function extractUnit(text: string): { cleanText: string; unit?: string } {
   const lowerWords = text.toLowerCase().split(/\s+/).filter(Boolean);
@@ -68,8 +91,7 @@ function extractUnit(text: string): { cleanText: string; unit?: string } {
     if (UNIT_MAP[w]) {
       const unit = UNIT_MAP[w];
       lowerWords.splice(i, 1);
-      // Remove filler prepositions left behind like "of" or "ka" / "ki"
-      const cleaned = lowerWords.filter(token => !['of'].includes(token)).join(' ').trim();
+      const cleaned = lowerWords.filter(token => !['of', 'nu', 'no', 'ni', 'na', 'ka', 'ki'].includes(token)).join(' ').trim();
       return { cleanText: cleaned, unit };
     }
   }
@@ -81,7 +103,7 @@ function extractUnit(text: string): { cleanText: string; unit?: string } {
  * e.g., "250 gram dal" on Dal stocked per "kg" -> 0.25 kg
  *       "500 ml oil" on Oil stocked per "L" -> 0.5 L
  */
-function resolveLooseQuantityForProduct(
+export function resolveLooseQuantityForProduct(
   qty: number,
   parsedUnit: string | undefined,
   product: Product
@@ -112,7 +134,7 @@ function resolveLooseQuantityForProduct(
 // Multilingual word-to-number & fractional expression normalizer
 // ============================================================
 export function wordsToNumbers(text: string, _locale?: Locale): string {
-  let lower = text.toLowerCase().trim();
+  let lower = normalizeIndicDigits(text).toLowerCase().trim();
 
   // Separate attached number+unit tokens: "250g", "250gm", "500ml", "1.5kg", "2L"
   lower = lower.replace(
@@ -126,38 +148,42 @@ export function wordsToNumbers(text: string, _locale?: Locale): string {
   lower = lower.replace(/\b1\/4\b/g, '0.25');
   lower = lower.replace(/\b3\/4\b/g, '0.75');
 
-  // Normalize compound Indian fractional expressions BEFORE single-word lookup
-  lower = lower.replace(/\b(?:ek|1)\s+(?:paav|pao|pav)\b/gi, '0.25');
-  lower = lower.replace(/\b(?:ek|1)\s+(?:aadha|adha|half)\b/gi, '0.5');
-  lower = lower.replace(/\bpaune\s+(?:do|2)\b/gi, '1.75');
-  lower = lower.replace(/\bpaune\s+(?:teen|3)\b/gi, '2.75');
-  lower = lower.replace(/\bpaune\s+(?:char|chaar|4)\b/gi, '3.75');
-  lower = lower.replace(/\bpaune\s+(?:paanch|panch|5)\b/gi, '4.75');
-  lower = lower.replace(/\bsava\s+(?:do|2)\b/gi, '2.25');
-  lower = lower.replace(/\bsava\s+(?:teen|3)\b/gi, '3.25');
-  lower = lower.replace(/\bsava\s+(?:char|chaar|4)\b/gi, '4.25');
-  lower = lower.replace(/\bsadhe\s+(?:teen|3)\b/gi, '3.5');
-  lower = lower.replace(/\bsadhe\s+(?:char|chaar|4)\b/gi, '4.5');
-  lower = lower.replace(/\bsadhe\s+(?:paanch|panch|5)\b/gi, '5.5');
-  lower = lower.replace(/\bsadhe\s+(?:chhah|che|6)\b/gi, '6.5');
-  lower = lower.replace(/\bsadhe\s+(?:saat|sat|7)\b/gi, '7.5');
-  lower = lower.replace(/\bsadhe\s+(?:aath|ath|8)\b/gi, '8.5');
-  lower = lower.replace(/\bsadhe\s+(?:nau|9)\b/gi, '9.5');
-  lower = lower.replace(/\bsadhe\s+(?:das|10)\b/gi, '10.5');
+  // Normalize compound Indian fractional expressions BEFORE single-word lookup (Hindi + Gujarati)
+  lower = lower.replace(/(?:^|\s)(?:ek|એક|1)\s+(?:paav|pao|pav|પા)(?=\s|$)/gi, ' 0.25');
+  lower = lower.replace(/(?:^|\s)(?:ek|એક|1)\s+(?:aadha|adha|adho|ardho|અડધો|અડધું|half)(?=\s|$)/gi, ' 0.5');
+
+  lower = lower.replace(/(?:^|\s)(?:paune|pauna|pona|પોણા|પોણો)\s+(?:do|be|બે|2)(?=\s|$)/gi, ' 1.75');
+  lower = lower.replace(/(?:^|\s)(?:paune|pauna|pona|પોણા|પોણો)\s+(?:teen|tran|ત્રણ|3)(?=\s|$)/gi, ' 2.75');
+  lower = lower.replace(/(?:^|\s)(?:paune|pauna|pona|પોણા|પોણો)\s+(?:char|chaar|ચાર|4)(?=\s|$)/gi, ' 3.75');
+  lower = lower.replace(/(?:^|\s)(?:paune|pauna|pona|પોણા|પોણો)\s+(?:paanch|panch|પાંચ|5)(?=\s|$)/gi, ' 4.75');
+
+  lower = lower.replace(/(?:^|\s)(?:sava|સવા)\s+(?:do|be|બે|2)(?=\s|$)/gi, ' 2.25');
+  lower = lower.replace(/(?:^|\s)(?:sava|સવા)\s+(?:teen|tran|ત્રણ|3)(?=\s|$)/gi, ' 3.25');
+  lower = lower.replace(/(?:^|\s)(?:sava|સવા)\s+(?:char|chaar|ચાર|4)(?=\s|$)/gi, ' 4.25');
+  lower = lower.replace(/(?:^|\s)(?:sava|સવા)\s+(?:paanch|panch|પાંચ|5)(?=\s|$)/gi, ' 5.25');
+
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:teen|tran|ત્રણ|3)(?=\s|$)/gi, ' 3.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:char|chaar|ચાર|4)(?=\s|$)/gi, ' 4.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:paanch|panch|પાંચ|5)(?=\s|$)/gi, ' 5.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:chhah|che|chha|છ|6)(?=\s|$)/gi, ' 6.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:saat|sat|સાત|7)(?=\s|$)/gi, ' 7.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:aath|ath|આઠ|8)(?=\s|$)/gi, ' 8.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:nau|nav|નવ|9)(?=\s|$)/gi, ' 9.5');
+  lower = lower.replace(/(?:^|\s)(?:sadhe|sadha|sada|સાડા)\s+(?:das|દસ|10)(?=\s|$)/gi, ' 10.5');
 
   // Protect "kar do" phrase so "do" isn't turned into "2"
   lower = lower.replace(/\bkar\s+do\b/gi, '__KAR_DO__');
 
   // Normalize currency words across all 3 languages
-  lower = lower.replace(/\b(rupaye|rupiya|rupee|rs|inr|rupees|\u0ab0\u0ac2\u0aaa\u0abf\u0aaf\u0abe|\u0ab0\u0ac2\u0aaa\u0abf\u0aaa\u0acd\u0ab0\u0a9c\u0abe)\b/gi, 'rupees');
-  lower = lower.replace(/\b(nag|dane)\b/gi, 'quantity');
-  lower = lower.replace(/\b(sirf|just|only|please)\b/gi, '');
+  lower = lower.replace(/\b(rupaye|rupiya|rupee|rs|inr|rupees|રૂપિયા|રૂપિયો)\b/gi, 'rupees');
+  lower = lower.replace(/\b(nag|dane|નંગ)\b/gi, 'quantity');
+  lower = lower.replace(/\b(sirf|just|only|please|aapo|aapjo|આપો|આપજો|de\s+do|dedo)\b/gi, '');
 
   // Gujarati / Hindi bought/sold markers
-  lower = lower.replace(/\b(khareeda|kharideyu|khareedya|\u0a96\u0ab0\u0ac0\u0aa6\u0acd\u0aaf\u0abe|\u0a96\u0ab0\u0ac0\u0aa6\u0abf\u0aaf\u0abe)\b/gi, 'bought');
-  lower = lower.replace(/\b(becha|vecheyu|\u0ab5\u0ac7\u0a9a\u0acd\u0aaf\u0abe)\b/gi, 'sold');
-  lower = lower.replace(/\b(hatao|kadho|hatavo|\u0a95\u0abe\u0aa2\u0acb)\b/gi, 'remove');
-  lower = lower.replace(/\b(udhaar|udhar|\u0a89\u0aa7\u0abe\u0ab0)\b/gi, 'udhaar');
+  lower = lower.replace(/\b(khareeda|kharideyu|khareedya|ખરીદ્યા|ખરીદિયા)\b/gi, 'bought');
+  lower = lower.replace(/\b(becha|vecheyu|વેચ્યા)\b/gi, 'sold');
+  lower = lower.replace(/\b(hatao|kadho|hatavo|કાઢો)\b/gi, 'remove');
+  lower = lower.replace(/\b(udhaar|udhar|ઉધાર)\b/gi, 'udhaar');
 
   // Replace number words with digits
   const words = lower.split(/\s+/).filter(Boolean);
@@ -197,6 +223,17 @@ export function generateAutoAliases(productName: string): string[] {
 }
 
 // ============================================================
+// Return ("wapas liya") detector
+// ============================================================
+function detectAndStripReturnIntent(lower: string): { isReturn: boolean; cleaned: string } {
+  const returnRegex = /(?:^|\s)(wapas\s+liya|vapas\s+liya|wapas\s+aaya|vapas\s+aaya|wapas|vapas|return\s+item|returned|return|pachhu\s+aapyu|pachhu|પાછું\s+આપ્યું|પાછું|વાપસ\s+લીધા|વાપસ)(?=\s|$)/gi;
+  const isReturn = returnRegex.test(lower);
+  if (!isReturn) return { isReturn: false, cleaned: lower };
+  const cleaned = lower.replace(returnRegex, ' ').replace(/\s+/g, ' ').trim();
+  return { isReturn: true, cleaned };
+}
+
+// ============================================================
 // Udhaar voice command detector
 // ============================================================
 function detectUdhaarCommand(lower: string): { isUdhaar: boolean; customerName?: string } {
@@ -223,14 +260,80 @@ function detectUdhaarCommand(lower: string): { isUdhaar: boolean; customerName?:
 }
 
 // ============================================================
-// Billing command parser (hardened for loose weights & regional units)
+// Merchant Alias Lookup (normalizedSpokenPhrase -> skuId)
 // ============================================================
-export function parseBillingCommand(rawInput: string, catalog: Product[], locale?: Locale): ParsedBillingCommand {
+function matchWithMerchantAliasOrFuzzy(
+  queryName: string,
+  catalog: Product[],
+  merchantVocabAliases?: Record<string, string>
+): {
+  product: Product;
+  score: number;
+  matchedByAlias: boolean;
+  matchedByTag: boolean;
+} | null {
+  const normQuery = normalizeText(queryName);
+  if (!normQuery) return null;
+
+  // 1. Exact Tag ID or Barcode match (highest priority)
+  const tagCandidate = normalizeTagLookup(
+    normQuery.replace(/^(?:tag|code|id|no|number)\s+/i, '')
+  );
+  if (tagCandidate) {
+    const tagHit = catalog.find(
+      p =>
+        (p.tagId && normalizeTagLookup(p.tagId) === tagCandidate) ||
+        (p.barcode && normalizeTagLookup(p.barcode) === tagCandidate)
+    );
+    if (tagHit) {
+      return { product: tagHit, score: 1.0, matchedByAlias: false, matchedByTag: true };
+    }
+  }
+
+  // 2. Merchant learned vocabulary alias
+  if (merchantVocabAliases && Object.keys(merchantVocabAliases).length > 0) {
+    const directSkuId = merchantVocabAliases[normQuery];
+    if (directSkuId) {
+      const hit = catalog.find(p => p.id === directSkuId);
+      if (hit) {
+        return { product: hit, score: 1.0, matchedByAlias: true, matchedByTag: false };
+      }
+    }
+  }
+
+  // 3. Fuzzy name / brand / catalog alias match
+  const fuzzy = findBestProductMatch(queryName, catalog);
+  if (fuzzy) {
+    return {
+      product: fuzzy.product,
+      score: fuzzy.score,
+      matchedByAlias: false,
+      matchedByTag: Boolean(fuzzy.matchedByTag)
+    };
+  }
+  return null;
+}
+
+// ============================================================
+// Billing command parser (hardened for loose weights, regional fractions & merchant aliases)
+// ============================================================
+export function parseBillingCommand(
+  rawInput: string,
+  catalog: Product[],
+  locale?: Locale,
+  merchantVocabAliases?: Record<string, string>
+): ParsedBillingCommand {
   const clean = rawInput.trim();
   if (!clean) return { type: 'unknown', rawText: rawInput };
 
   const normalizedText = wordsToNumbers(clean, locale);
-  const lower = normalizedText.toLowerCase();
+  const returnCheck = detectAndStripReturnIntent(normalizedText.toLowerCase());
+  const lower = returnCheck.cleaned;
+  const isReturn = returnCheck.isReturn;
+
+  if (!lower && isReturn) {
+    return { type: 'unknown', rawText: clean, isReturn: true };
+  }
 
   // --- Udhaar detection (can appear in any command) ---
   const udhaarResult = detectUdhaarCommand(lower);
@@ -238,7 +341,8 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
     return {
       type: 'set_udhaar',
       rawText: clean,
-      udhaarCustomerName: udhaarResult.customerName
+      udhaarCustomerName: udhaarResult.customerName,
+      isReturn,
     };
   }
 
@@ -251,12 +355,14 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
   const removeMatch = lower.match(/(?:remove|delete|drop|cancel|hatao|hata do|kadho)\s+(?:item\s+)?(?:(\d+(?:\.\d+)?)\s+)?(.+)/i);
   if (removeMatch) {
     const targetName = removeMatch[2].replace(/\b(ko|hatao|hata do|kadho)\b/gi, '').trim();
-    const matched = findBestProductMatch(targetName, catalog);
+    const matched = matchWithMerchantAliasOrFuzzy(targetName, catalog, merchantVocabAliases);
     return {
       type: 'remove_item',
       rawText: clean,
+      spokenQuery: targetName,
       productName: matched ? matched.product.name : targetName,
-      matchedProduct: matched?.product
+      matchedProduct: matched?.product,
+      matchScore: matched?.score,
     };
   }
 
@@ -268,17 +374,21 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
     if (match) {
       const targetName = match[1].trim();
       const targetQty = parseFloat(match[2]);
-      const matched = findBestProductMatch(targetName, catalog);
+      const matched = matchWithMerchantAliasOrFuzzy(targetName, catalog, merchantVocabAliases);
 
-      const anomaly = isLookalikeAmbiguous(targetQty)
-        ? { originalQty: targetQty, alternateQty: isLookalikeAmbiguous(targetQty)![0] === targetQty ? isLookalikeAmbiguous(targetQty)![1] : isLookalikeAmbiguous(targetQty)![0], reason: 'Ambiguous number' }
+      const pair = isLookalikeAmbiguous(targetQty);
+      const anomaly = pair
+        ? { originalQty: targetQty, alternateQty: pair[0] === targetQty ? pair[1] : pair[0], reason: `Check quantity: ${pair[0]} vs ${pair[1]}` }
         : undefined;
 
       return {
         type: 'update_qty',
         rawText: clean,
+        spokenQuery: targetName,
         productName: matched ? matched.product.name : targetName,
         matchedProduct: matched?.product,
+        matchScore: matched?.score,
+        matchedByMerchantAlias: matched?.matchedByAlias,
         targetQty: isNaN(targetQty) ? 1 : targetQty,
         anomaly
       };
@@ -300,21 +410,24 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
     const { cleanText, unit } = extractUnit(namePart);
     namePart = cleanText;
 
-    const existing = findBestProductMatch(namePart, catalog);
+    const existing = matchWithMerchantAliasOrFuzzy(namePart, catalog, merchantVocabAliases);
     if (existing && existing.score >= 0.85) {
       const resolved = resolveLooseQuantityForProduct(rawQty, unit, existing.product);
-      const anomaly = isLookalikeAmbiguous(resolved.qty) ? {
+      const pair = isLookalikeAmbiguous(resolved.qty);
+      const anomaly = pair ? {
         originalQty: resolved.qty,
-        alternateQty: isLookalikeAmbiguous(resolved.qty)![0] === resolved.qty
-          ? isLookalikeAmbiguous(resolved.qty)![1]
-          : isLookalikeAmbiguous(resolved.qty)![0],
-        reason: 'Ambiguous quantity'
+        alternateQty: pair[0] === resolved.qty ? pair[1] : pair[0],
+        reason: `Ambiguous number: ${pair[0]} vs ${pair[1]}`
       } : undefined;
       return {
         type: 'add_item',
         rawText: clean,
+        spokenQuery: namePart,
         productName: existing.product.name,
         matchedProduct: existing.product,
+        matchScore: existing.score,
+        matchedByMerchantAlias: existing.matchedByAlias,
+        isReturn,
         qty: resolved.qty,
         unit: resolved.unit,
         price: existing.product.sellingPrice,
@@ -330,16 +443,45 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
     return {
       type: 'create_and_add',
       rawText: clean,
+      spokenQuery: namePart,
       productName: capitalizeWords(namePart),
       price,
       qty: rawQty,
       unit,
+      isReturn,
       anomaly: priceAnomaly ? { reason: `Price ₹${price} deviates significantly from catalog average ₹${avgCatalogPrice.toFixed(0)}` } : undefined,
       udhaarCustomerName: udhaarResult.isUdhaar ? udhaarResult.customerName : undefined
     };
   }
 
-  // --- Known & loose-weight items ---
+  // --- Known & loose-weight items (check full-phrase Tag ID before trailing-number split, e.g. "ray 1" -> RAY1) ---
+  const wholeTagLookup = normalizeTagLookup(
+    lower.replace(/^(?:just|add|please add|put)\s+/i, '').replace(/^(?:tag|code|id|no|number)\s+/i, '')
+  );
+  const directWholeTagHit = wholeTagLookup
+    ? catalog.find(
+        p =>
+          (p.tagId && normalizeTagLookup(p.tagId) === wholeTagLookup) ||
+          (p.barcode && normalizeTagLookup(p.barcode) === wholeTagLookup)
+      )
+    : undefined;
+  if (directWholeTagHit) {
+    return {
+      type: 'add_item',
+      rawText: clean,
+      spokenQuery: lower,
+      productName: directWholeTagHit.name,
+      matchedProduct: directWholeTagHit,
+      matchScore: 1.0,
+      matchedByMerchantAlias: false,
+      matchedByTag: true,
+      isReturn,
+      qty: 1,
+      unit: directWholeTagHit.unit,
+      price: directWholeTagHit.sellingPrice
+    };
+  }
+
   const leadingQtyMatch = lower.match(/^(\d+(?:\.\d+)?)\s+(.+)$/);
   const trailingQtyMatch = lower.match(/^(.+?)\s+(\d+(?:\.\d+)?)$/);
 
@@ -365,22 +507,26 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
   queryName = unitResult.cleanText;
   parsedUnit = unitResult.unit;
 
-  const match = findBestProductMatch(queryName, catalog);
+  const match = matchWithMerchantAliasOrFuzzy(queryName, catalog, merchantVocabAliases);
   if (match) {
     const resolved = resolveLooseQuantityForProduct(parsedQty, parsedUnit, match.product);
-    const anomaly = isLookalikeAmbiguous(resolved.qty) ? {
+    const pair = isLookalikeAmbiguous(resolved.qty);
+    const anomaly = pair ? {
       originalQty: resolved.qty,
-      alternateQty: isLookalikeAmbiguous(resolved.qty)![0] === resolved.qty
-        ? isLookalikeAmbiguous(resolved.qty)![1]
-        : isLookalikeAmbiguous(resolved.qty)![0],
-      reason: 'Ambiguous quantity'
+      alternateQty: pair[0] === resolved.qty ? pair[1] : pair[0],
+      reason: `Ambiguous number: ${pair[0]} vs ${pair[1]}`
     } : undefined;
 
     return {
       type: 'add_item',
       rawText: clean,
+      spokenQuery: queryName,
       productName: match.product.name,
       matchedProduct: match.product,
+      matchScore: match.score,
+      matchedByMerchantAlias: match.matchedByAlias,
+      matchedByTag: match.matchedByTag,
+      isReturn,
       qty: resolved.qty,
       unit: resolved.unit,
       price: match.product.sellingPrice,
@@ -392,9 +538,11 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
   return {
     type: 'unknown',
     rawText: clean,
+    spokenQuery: queryName,
     productName: capitalizeWords(queryName),
     qty: parsedQty,
     unit: parsedUnit,
+    isReturn,
     needsPriceFallback: true,
     udhaarCustomerName: udhaarResult.isUdhaar ? udhaarResult.customerName : undefined
   };
@@ -403,15 +551,20 @@ export function parseBillingCommand(rawInput: string, catalog: Product[], locale
 /**
  * Splits multi-item spoken phrases like "paav kilo cheeni aur 250 gram dal"
  */
-export function parseBillingCommands(rawInput: string, catalog: Product[], locale?: Locale): ParsedBillingCommand[] {
+export function parseBillingCommands(
+  rawInput: string,
+  catalog: Product[],
+  locale?: Locale,
+  merchantVocabAliases?: Record<string, string>
+): ParsedBillingCommand[] {
   const parts = rawInput
-    .split(/\s*(?:,|\band\b|\baur\b|\bplus\b)\s*/i)
+    .split(/\s*(?:,|\band\b|\baur\b|\bplus\b|\bઅને\b)\s*/i)
     .map(s => s.trim())
     .filter(Boolean);
   if (parts.length <= 1) {
-    return [parseBillingCommand(rawInput, catalog, locale)];
+    return [parseBillingCommand(rawInput, catalog, locale, merchantVocabAliases)];
   }
-  return parts.map(part => parseBillingCommand(part, catalog, locale));
+  return parts.map(part => parseBillingCommand(part, catalog, locale, merchantVocabAliases));
 }
 
 // ============================================================

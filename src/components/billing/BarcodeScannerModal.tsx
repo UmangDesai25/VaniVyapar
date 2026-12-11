@@ -3,10 +3,12 @@ import { createPortal } from 'react-dom';
 import { ScanBarcode, Camera, X, CheckCircle2, Keyboard, Sparkles } from 'lucide-react';
 import { Product } from '../../types';
 import { formatINR } from '../../utils/currency';
+import { normalizeTagLookup } from '../../utils/tagUtils';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
   catalog: Product[];
+  mode?: 'billing' | 'register' | 'lookup';
   onClose: () => void;
   onBarcodeDetected: (barcode: string) => void;
 }
@@ -14,6 +16,7 @@ interface BarcodeScannerModalProps {
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   isOpen,
   catalog,
+  mode = 'billing',
   onClose,
   onBarcodeDetected
 }) => {
@@ -129,15 +132,23 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   if (!isOpen) return null;
 
-  const sampleBarcodedItems = catalog.filter(p => Boolean(p.barcode)).slice(0, 6);
+  const sampleBarcodedItems = catalog.filter(p => Boolean(p.barcode || p.tagId)).slice(0, 6);
+  const cleanedManual = manualCode.trim();
+  const normalizedManualTag = cleanedManual ? normalizeTagLookup(cleanedManual) : '';
+  const liveMatch = cleanedManual
+    ? catalog.find(
+        p =>
+          (p.barcode && p.barcode.toLowerCase() === cleanedManual.toLowerCase()) ||
+          (p.tagId && normalizeTagLookup(p.tagId) === normalizedManualTag)
+      )
+    : undefined;
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = manualCode.trim();
-    if (!cleaned) return;
+    if (!cleanedManual) return;
     playScanBeep();
-    setLastScanned(cleaned);
-    onBarcodeDetected(cleaned);
+    setLastScanned(cleanedManual);
+    onBarcodeDetected(cleanedManual);
     setManualCode('');
   };
 
@@ -157,8 +168,18 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               <ScanBarcode className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-extrabold text-ink">Barcode / Camera Scanner</h3>
-              <p className="text-[11px] text-ink-muted">Scan EAN/UPC FMCG packs or use USB HID scanner</p>
+              <h3 className="text-base font-extrabold text-ink">
+                {mode === 'register'
+                  ? 'Scan Barcode to Register Item'
+                  : mode === 'lookup'
+                  ? 'Scan Barcode / Tag Lookup'
+                  : 'Barcode & Tag Scanner'}
+              </h3>
+              <p className="text-[11px] text-ink-muted">
+                {mode === 'register'
+                  ? 'Scan product barcode with camera or USB HID scanner'
+                  : 'Scan EAN/UPC barcode or type unique Tag ID (e.g. RAY1)'}
+              </p>
             </div>
           </div>
           <button
@@ -204,55 +225,78 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           </div>
         )}
 
-        {/* Manual / Hardware HID Barcode Entry */}
-        <form onSubmit={handleManualSubmit} className="flex gap-2">
-          <div className="relative flex-1">
-            <Keyboard className="w-4 h-4 text-ink-muted absolute left-3 top-2.5" />
-            <input
-              type="text"
-              data-testid="manual-barcode-input"
-              value={manualCode}
-              onChange={e => setManualCode(e.target.value)}
-              placeholder="Scan or type EAN barcode (e.g. 8906010501129)"
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface-subtle border border-line text-xs font-mono text-ink outline-none focus:border-calm-600"
-              autoFocus
-            />
+        {/* Manual / Hardware HID Barcode or Tag Entry */}
+        <form onSubmit={handleManualSubmit} className="space-y-2">
+          <div className="flex gap-2">
+            <div className="relative flex-1">
+              <Keyboard className="w-4 h-4 text-ink-muted absolute left-3 top-2.5" />
+              <input
+                type="text"
+                data-testid="manual-barcode-input"
+                value={manualCode}
+                onChange={e => setManualCode(e.target.value)}
+                placeholder={
+                  mode === 'register'
+                    ? 'Scan or type EAN barcode (e.g. 8906010501129)'
+                    : 'Scan barcode or enter Tag ID (e.g. RAY1)'
+                }
+                className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface-subtle border border-line text-xs font-mono text-ink outline-none focus:border-calm-600"
+                autoFocus
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={!manualCode.trim()}
+              className="px-4 py-2 rounded-xl bg-calm-600 hover:bg-calm-700 text-white text-xs font-bold disabled:opacity-45"
+            >
+              {mode === 'register' ? 'Capture' : mode === 'lookup' ? 'Find' : 'Add'}
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={!manualCode.trim()}
-            className="px-4 py-2 rounded-xl bg-calm-600 hover:bg-calm-700 text-white text-xs font-bold disabled:opacity-45"
-          >
-            Add
-          </button>
+          {liveMatch && (
+            <div className="px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+              <span className="truncate">
+                Detected: <strong>{liveMatch.name}</strong>
+                {liveMatch.brand ? ` (${liveMatch.brand})` : ''}
+              </span>
+              {liveMatch.tagId && (
+                <span className="font-mono font-bold shrink-0">[{liveMatch.tagId}]</span>
+              )}
+            </div>
+          )}
         </form>
 
-        {/* Quick Sample FMCG Barcodes */}
-        {sampleBarcodedItems.length > 0 && (
+        {/* Quick Sample Barcodes / Tags */}
+        {mode !== 'register' && sampleBarcodedItems.length > 0 && (
           <div className="space-y-1.5">
             <p className="text-[10px] font-bold uppercase tracking-wider text-ink-muted flex items-center gap-1">
               <Sparkles className="w-3 h-3 text-calm-600" />
-              Quick Tap to Simulate Barcode Scan
+              Quick Tap to Test Scan / Tag Lookup
             </p>
-            <div className="grid grid-cols-2 gap-1.5 max-h-32 overflow-y-auto">
-              {sampleBarcodedItems.map(item => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    if (!item.barcode) return;
-                    playScanBeep();
-                    setLastScanned(item.barcode);
-                    onBarcodeDetected(item.barcode);
-                  }}
-                  className="p-2 rounded-xl bg-surface-subtle hover:bg-surface-muted border border-line text-left transition-colors"
-                >
-                  <p className="text-[11px] font-bold text-ink truncate">{item.name}</p>
-                  <p className="text-[10px] font-mono text-ink-muted">
-                    {item.barcode} · {formatINR(item.sellingPrice, false)}
-                  </p>
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+              {sampleBarcodedItems.map(item => {
+                const scanValue = item.barcode || item.tagId;
+                if (!scanValue) return null;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      playScanBeep();
+                      setLastScanned(scanValue);
+                      onBarcodeDetected(scanValue);
+                    }}
+                    className="p-2 rounded-xl bg-surface-subtle hover:bg-surface-muted border border-line text-left transition-colors"
+                  >
+                    <p className="text-[11px] font-bold text-ink truncate">
+                      {item.name}
+                      {item.brand ? ` (${item.brand})` : ''}
+                    </p>
+                    <p className="text-[10px] font-mono text-ink-muted truncate">
+                      {item.tagId ? `${item.tagId} · ` : ''}{item.barcode || 'No EAN'} · {formatINR(item.sellingPrice, false)}
+                    </p>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

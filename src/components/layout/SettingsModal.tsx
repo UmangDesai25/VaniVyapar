@@ -1,42 +1,47 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { useStore } from '../../context/StoreContext';
-import { ShopCategory } from '../../types';
 import { INDIAN_LANGUAGES } from '../../i18n/translations';
 import { inferPincodeFromAddress } from '../../utils/pincodeLookup';
+import { triggerFileDownload } from '../../utils/receiptGen';
 import {
-  X, QrCode, Share2, RotateCcw, LogOut, Crown, Globe, ArrowUpRight
+  X, QrCode, Share2, RotateCcw, LogOut, Crown, Globe, ArrowUpRight, Lock, Radio, Users, Download, Upload, Database, Sparkles, Trash2
 } from 'lucide-react';
-
-const SHOP_CATEGORIES: ShopCategory[] = [
-  'Kirana & Grocery',
-  'Pharmacy & Medical',
-  'Clothing & Apparel',
-  'Electronics & Mobile',
-  'Hardware & Electrical',
-  'Stationery & Books',
-  'Bakery & Dairy',
-  'Salon & Beauty',
-  'Cafe & Restaurant',
-  'General & Other',
-];
 
 export const SettingsModal: React.FC = () => {
   const {
+    authUser,
+    savedAccounts,
     isSettingsOpen,
     setSettingsOpen,
     setPackagesOpen,
     setShopCardOpen,
+    setAccountSwitcherOpen,
     settings,
     updateSettings,
+    liveConnectedDevices,
     setLocale,
     subscribeNewsletter,
     resetAllData,
-    signOut,
+    requestSignOut,
+    exportFullBackup,
+    importFullBackup,
+    storageEngine,
+    merchantVocabAliases,
+    removeMerchantVocabAlias,
+    catalog,
+    addToast,
     t
   } = useStore();
   const [newsEmail, setNewsEmail] = React.useState(settings.newsletterEmail || '');
   const [newsFreq, setNewsFreq] = React.useState<'daily' | 'weekly'>(settings.newsletterFrequency || 'weekly');
+  const [syncCodeDraft, setSyncCodeDraft] = React.useState(settings.shopSyncId || 'default-shop');
+  const [restoreFeedback, setRestoreFeedback] = React.useState<{ ok: boolean; msg: string } | null>(null);
+  const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  React.useEffect(() => {
+    setSyncCodeDraft(settings.shopSyncId || 'default-shop');
+  }, [settings.shopSyncId, isSettingsOpen]);
 
   if (!isSettingsOpen) return null;
 
@@ -156,16 +161,62 @@ export const SettingsModal: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="text-[11px] font-semibold text-ink-secondary block mb-1">{t('settings.category')}</label>
-                <select
-                  value={settings.shopCategory}
-                  onChange={e => updateSettings({ shopCategory: e.target.value as ShopCategory })}
-                  className="w-full px-2.5 py-2.5 rounded-xl bg-surface-subtle border border-line text-xs text-ink outline-none focus:border-calm-600"
+                <label className="text-[11px] font-semibold text-ink-secondary block mb-1 flex items-center gap-1">
+                  <span>{t('settings.category')}</span>
+                  <Lock className="w-3 h-3 text-ink-muted" />
+                </label>
+                <div
+                  data-testid="settings-locked-category"
+                  title="Shop category is locked after onboarding so your Stock, GST & Khata ledger remain consistent."
+                  className="w-full px-3 py-2.5 rounded-xl bg-surface-muted/70 border border-line text-xs font-semibold text-ink-secondary flex items-center justify-between gap-2 select-none"
                 >
-                  {SHOP_CATEGORIES.map(c => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
+                  <span className="truncate">{settings.shopCategory}</span>
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-ink-muted shrink-0">
+                    Locked
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Real-Time Multi-Device & Multi-Branch Shop Sync */}
+            <div className="p-3 rounded-2xl bg-surface-subtle border border-line space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Radio className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-ink">
+                      Real-Time Multi-Device &amp; Branch Sync
+                    </p>
+                    <p className="text-[10px] text-ink-muted">
+                      Same code syncs multiple devices live; use a new code for a 2nd shop location.
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                  {liveConnectedDevices} {liveConnectedDevices === 1 ? 'Device' : 'Devices'} Live
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  data-testid="settings-shop-sync-input"
+                  value={syncCodeDraft}
+                  onChange={e => setSyncCodeDraft(e.target.value)}
+                  placeholder="e.g. main-shop or branch-2"
+                  className="flex-1 px-3 py-2 rounded-xl bg-surface border border-line text-xs font-mono text-ink outline-none focus:border-calm-600"
+                />
+                <button
+                  type="button"
+                  data-testid="settings-shop-sync-apply"
+                  onClick={() => {
+                    const cleaned = syncCodeDraft.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'default-shop';
+                    setSyncCodeDraft(cleaned);
+                    updateSettings({ shopSyncId: cleaned });
+                  }}
+                  className="px-3 py-2 rounded-xl bg-calm-600 hover:bg-calm-700 text-white text-xs font-bold shrink-0"
+                >
+                  Connect
+                </button>
               </div>
             </div>
 
@@ -355,6 +406,111 @@ export const SettingsModal: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {/* Backup & Restore Shop Data (.json) — IndexedDB Free Persistence */}
+            <div data-testid="backup-restore-section" className="p-3.5 rounded-2xl bg-surface-subtle border border-line space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-ink">Backup &amp; Restore Shop Data (.json)</p>
+                    <p className="text-[10px] text-ink-muted">
+                      Stored locally in {storageEngine} (no 5 MB limit). Save backups to WhatsApp or Google Drive.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="download-backup-json-btn"
+                  onClick={() => {
+                    const backup = exportFullBackup();
+                    const slug = (settings.storeName || 'vanivyapar').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                    const dateStr = new Date().toISOString().slice(0, 10);
+                    triggerFileDownload(
+                      `${slug}-backup-${dateStr}.json`,
+                      JSON.stringify(backup, null, 2),
+                      'application/json'
+                    );
+                    addToast('Full shop JSON backup downloaded!', 'success', 'Backup Saved');
+                  }}
+                  className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Full Backup</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="trigger-restore-backup-btn"
+                  onClick={() => backupFileInputRef.current?.click()}
+                  className="py-2 px-3 rounded-xl bg-surface hover:bg-surface-muted border border-line text-ink text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5 text-calm-600" />
+                  <span>Restore from Backup</span>
+                </button>
+                <input
+                  ref={backupFileInputRef}
+                  data-testid="restore-backup-json-input"
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={async e => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    const text = await file.text();
+                    const res = await importFullBackup(text);
+                    setRestoreFeedback({ ok: res.success, msg: res.message });
+                    if (!res.success) addToast(res.message, 'error', 'Invalid Backup');
+                  }}
+                />
+              </div>
+
+              {restoreFeedback && (
+                <p className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg ${
+                  restoreFeedback.ok
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                }`}>
+                  {restoreFeedback.msg}
+                </p>
+              )}
+            </div>
+
+            {/* Learned Shop Voice Aliases */}
+            {Object.keys(merchantVocabAliases).length > 0 && (
+              <div className="p-3 rounded-2xl bg-surface-subtle border border-line space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-ink flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-calm-600" />
+                    Learned Voice Aliases ({Object.keys(merchantVocabAliases).length})
+                  </span>
+                </div>
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {Object.entries(merchantVocabAliases).map(([phrase, skuId]) => {
+                    const prod = catalog.find(p => p.id === skuId);
+                    return (
+                      <div key={phrase} className="flex items-center justify-between text-[11px] bg-surface px-2.5 py-1.5 rounded-lg border border-line">
+                        <span className="truncate pr-2 text-ink-secondary">
+                          <strong className="text-ink">"{phrase}"</strong> → {prod?.name || skuId}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeMerchantVocabAlias(phrase)}
+                          className="text-ink-muted hover:text-rose-600 shrink-0"
+                          title="Remove learned alias"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5 pt-2">
@@ -376,7 +532,7 @@ export const SettingsModal: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex items-center justify-between pt-3 border-t border-line">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-line">
             <button
               type="button"
               data-testid="reset-demo-button"
@@ -386,15 +542,33 @@ export const SettingsModal: React.FC = () => {
               <RotateCcw className="w-3.5 h-3.5" />
               {t('settings.resetDemo')}
             </button>
-            <button
-              type="button"
-              data-testid="signout-button"
-              onClick={signOut}
-              className="text-xs font-semibold text-rose-600 hover:text-rose-700 flex items-center gap-1"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              {t('settings.signOut')}
-            </button>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                data-testid="change-account-button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setAccountSwitcherOpen(true);
+                }}
+                className="text-xs font-bold text-calm-600 hover:text-calm-700 flex items-center gap-1"
+                title={authUser?.email || authUser?.phone || 'Switch between saved shop accounts'}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Change Account{savedAccounts.length > 1 ? ` (${savedAccounts.length})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="signout-button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  requestSignOut();
+                }}
+                className="text-xs font-semibold text-rose-600 hover:text-rose-700 flex items-center gap-1"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                {t('settings.signOut')}
+              </button>
+            </div>
           </div>
           <div className="h-safe-bottom" />
         </div>

@@ -16,10 +16,12 @@
     "clsx": "^2.1.1",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "firebase": "^13.5.0",
     "lucide-react": "^1.16.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "sarvamai": "^1.1.23",
     "tailwind-merge": "^3.0.2"
   },
   "devDependencies": {

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { ShopCategory } from '../../types';
 import { CATEGORY_PALETTES, applyCategoryPalette } from '../../utils/categoryThemes';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 import { inferPincodeFromAddress, lookupPincodeOnline } from '../../utils/pincodeLookup';
 import {
   Store, ArrowRight, ArrowLeft, CheckCircle2, QrCode,
@@ -103,9 +104,10 @@ export const OnboardingPage: React.FC = () => {
   };
 
   const handleSkipSetup = () => {
+    const cleanSample = getCategoryExamples(shopCategory).shopPlaceholder.replace(/^e\.g\.\s*/i, '');
     completeOnboarding({
-      storeName: storeName.trim() || 'Sharma Kirana & General Store',
-      ownerName: ownerName.trim() || authUser?.name || 'Ramesh Sharma',
+      storeName: storeName.trim() || cleanSample,
+      ownerName: ownerName.trim() || authUser?.name || 'Merchant',
       shopCategory,
       phone: phone.trim() || '9876543210'
     });
@@ -156,7 +158,7 @@ export const OnboardingPage: React.FC = () => {
                     data-testid="onboarding-shop-name"
                     value={storeName}
                     onChange={e => setStoreName(e.target.value)}
-                    placeholder="e.g. Laxmi Kirana & General Store"
+                    placeholder={getCategoryExamples(shopCategory).shopPlaceholder}
                     className="w-full pl-10 pr-4 py-3 rounded-xl bg-surface-subtle border border-line text-sm text-ink outline-none focus:border-calm-600"
                   />
                 </div>
@@ -198,7 +200,7 @@ export const OnboardingPage: React.FC = () => {
               {/* Shop Category */}
               <div>
                 <label className="text-xs font-semibold text-ink-secondary block mb-2">
-                  Shop Category <span className="text-ink-muted font-normal">(Sets your shop color theme)</span>
+                  Shop Category <span className="text-ink-muted font-normal">(Locked after setup — sets stock, GST &amp; theme)</span>
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   {SHOP_CATEGORIES.map(cat => {

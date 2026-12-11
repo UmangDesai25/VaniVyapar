@@ -4,24 +4,19 @@ import { DemoChips } from '../common/DemoChips';
 import { RestockResultBanner } from './RestockResultBanner';
 import { BulkStockModal } from './BulkStockModal';
 import { BillUploadModal } from './BillUploadModal';
+import { BarcodeScannerModal } from '../billing/BarcodeScannerModal';
 import { useVoiceRecognition } from '../../hooks/useVoiceRecognition';
 import { parseRestockCommand, formatProductName } from '../../utils/nlpParser';
+import { formatTagId, generateUniqueTagId, findTagConflict } from '../../utils/tagUtils';
 import { formatINR } from '../../utils/currency';
 import { STANDARD_GST_RATES, suggestGstForProduct } from '../../utils/gstRates';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 import { Product, RestockResult } from '../../types';
 import {
   Boxes, Mic, Plus, Minus, Pencil, Check, Layers,
-  Search, Trash2, X, PackagePlus, AlertTriangle, Upload, ShieldCheck
+  Search, Trash2, X, PackagePlus, AlertTriangle, Upload, ShieldCheck,
+  Tag, ScanBarcode, Sparkles
 } from 'lucide-react';
-
-const STOCK_DEMO_CHIPS = [
-  "Bought 10 Balaji masala wafers for 100 rupees",
-  "Added 20 Parle-G for 80 rupees",
-  "Bought 15 Balaji masala wafers",
-  "Removed 3 Amul milk",
-  "Damaged 2 Maggi",
-  "Bought 20 Kurkure Masala Munch for 160 rupees"
-];
 
 export const StockTab: React.FC = () => {
   const {
@@ -37,6 +32,7 @@ export const StockTab: React.FC = () => {
     bulkUpdateCatalog,
     addToast
   } = useStore();
+  const categoryExamples = useMemo(() => getCategoryExamples(settings.shopCategory), [settings.shopCategory]);
 
   const [textInput, setTextInput] = useState('');
   const [gstInclusiveRestock, setGstInclusiveRestock] = useState(false);
@@ -54,6 +50,9 @@ export const StockTab: React.FC = () => {
 
   // Add New Stock Item Modal State
   const [newName, setNewName] = useState('');
+  const [newBrand, setNewBrand] = useState('');
+  const [newTagId, setNewTagId] = useState('');
+  const [tagError, setTagError] = useState<string | null>(null);
   const [newCategory, setNewCategory] = useState('General');
   const [newUnit, setNewUnit] = useState('pcs');
   const [newBuyPrice, setNewBuyPrice] = useState('');
@@ -64,6 +63,7 @@ export const StockTab: React.FC = () => {
   const [newGstManual, setNewGstManual] = useState<boolean>(false);
   const [newBuyIncludesGst, setNewBuyIncludesGst] = useState<boolean>(false);
   const [newBarcode, setNewBarcode] = useState('');
+  const [scannerTarget, setScannerTarget] = useState<'new-item' | 'search' | null>(null);
 
   const handleToggleEditMode = () => {
     if (!isEditMode) {
@@ -71,7 +71,25 @@ export const StockTab: React.FC = () => {
       setConfirmDeleteId(null);
       setIsEditMode(true);
     } else {
-      bulkUpdateCatalog(editableCatalog);
+      const seenTags = new Map<string, string>();
+      for (const item of editableCatalog) {
+        const cleanTag = item.tagId ? formatTagId(item.tagId) : '';
+        if (cleanTag) {
+          const existingOwner = seenTags.get(cleanTag);
+          if (existingOwner) {
+            addToast(`Duplicate Tag "${cleanTag}" on "${item.name}" and "${existingOwner}". Each item must have a unique Tag ID.`, 'warning', 'Duplicate Tag ID');
+            return;
+          }
+          seenTags.set(cleanTag, item.name);
+        }
+      }
+      const normalized = editableCatalog.map(item => ({
+        ...item,
+        brand: item.brand?.trim() || undefined,
+        tagId: item.tagId ? formatTagId(item.tagId) : undefined,
+        barcode: item.barcode?.trim() || undefined
+      }));
+      bulkUpdateCatalog(normalized);
       setConfirmDeleteId(null);
       setIsEditMode(false);
     }
@@ -96,12 +114,22 @@ export const StockTab: React.FC = () => {
   const handleCreateItem = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
+    const cleanTag = formatTagId(newTagId);
+    if (cleanTag) {
+      const conflict = findTagConflict(cleanTag, catalog);
+      if (conflict) {
+        setTagError(`Tag "${cleanTag}" is already assigned to ${conflict.name}${conflict.brand ? ` (${conflict.brand})` : ''}.`);
+        return;
+      }
+    }
     const suggestion = suggestGstForProduct(newName.trim(), newCategory.trim());
     const finalGst = newGstManual ? newGstRate : suggestion.gstRate;
     const rawBuy = Math.max(0, parseFloat(newBuyPrice) || 0);
     const created = createOrUpdateProduct(
       {
         name: newName.trim(),
+        brand: newBrand.trim() || undefined,
+        tagId: cleanTag || undefined,
         category: newCategory.trim() || 'General',
         unit: newUnit.trim() || 'pcs',
         buyingPrice: rawBuy,
@@ -114,8 +142,14 @@ export const StockTab: React.FC = () => {
       },
       { gstInclusiveBuy: newBuyIncludesGst }
     );
-    addToast(`Added "${created.name}" (${finalGst}% GST) to stock catalog`, 'success');
+    addToast(
+      `Added "${created.name}"${created.brand ? ` (${created.brand})` : ''} · Tag ${created.tagId} (${finalGst}% GST)`,
+      'success'
+    );
     setNewName('');
+    setNewBrand('');
+    setNewTagId('');
+    setTagError(null);
     setNewBuyPrice('');
     setNewSellPrice('');
     setNewStockQty('10');
@@ -170,6 +204,9 @@ export const StockTab: React.FC = () => {
       const q = searchQuery.toLowerCase();
       return (
         item.name.toLowerCase().includes(q) ||
+        (item.brand && item.brand.toLowerCase().includes(q)) ||
+        (item.tagId && item.tagId.toLowerCase().includes(q)) ||
+        (item.barcode && item.barcode.toLowerCase().includes(q)) ||
         (item.category && item.category.toLowerCase().includes(q)) ||
         (item.aliases && item.aliases.some(a => a.toLowerCase().includes(q)))
       );
@@ -258,7 +295,7 @@ export const StockTab: React.FC = () => {
               data-testid="stock-restock-input"
               value={textInput}
               onChange={e => setTextInput(e.target.value)}
-              placeholder='Speak or type: "Bought 10 Balaji wafers for 80 rupees"'
+              placeholder={categoryExamples.stockPlaceholder}
               className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-surface-subtle border border-line focus:border-calm-600 text-xs sm:text-sm text-ink placeholder-ink-muted outline-none"
             />
             <button
@@ -318,7 +355,7 @@ export const StockTab: React.FC = () => {
       </div>
 
       <DemoChips
-        chips={STOCK_DEMO_CHIPS}
+        chips={categoryExamples.stockChips}
         onSelectChip={chip => simulateVoiceInput(chip)}
         title="Stock Voice Examples"
       />
@@ -327,7 +364,7 @@ export const StockTab: React.FC = () => {
         <RestockResultBanner result={restockResult} onDismiss={() => setRestockResult(null)} />
       )}
 
-      {/* Search + Filter */}
+      {/* Search + Barcode + Filter */}
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
           <Search className="w-4 h-4 absolute left-3 top-2.5 text-ink-muted" />
@@ -335,10 +372,19 @@ export const StockTab: React.FC = () => {
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            placeholder="Search stock name, category, or alias..."
+            placeholder="Search item, brand, tag (e.g. RAY1), or barcode..."
             className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface border border-line text-xs text-ink placeholder-ink-muted outline-none focus:border-calm-600"
           />
         </div>
+        <button
+          type="button"
+          onClick={() => setScannerTarget('search')}
+          title="Scan barcode or enter Tag ID to locate stock"
+          className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface hover:bg-surface-muted border border-line hover:border-calm-600 text-xs font-semibold text-ink transition-colors shrink-0"
+        >
+          <ScanBarcode className="w-4 h-4 text-calm-600" />
+          <span className="hidden sm:inline">Scan</span>
+        </button>
         <div className="flex items-center bg-surface border border-line rounded-xl p-0.5 text-xs">
           <button
             onClick={() => setStockFilter('all')}
@@ -468,7 +514,27 @@ export const StockTab: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div>
+                      <label className="text-[10px] text-ink-muted block mb-0.5">Brand Name</label>
+                      <input
+                        type="text"
+                        value={product.brand || ''}
+                        onChange={e => handleEditChange(product.id, 'brand', e.target.value)}
+                        placeholder="e.g. Raymond"
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-surface-subtle border border-line text-xs text-ink outline-none focus:border-calm-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-ink-muted block mb-0.5">Unique Tag ID</label>
+                      <input
+                        type="text"
+                        value={product.tagId || ''}
+                        onChange={e => handleEditChange(product.id, 'tagId', formatTagId(e.target.value))}
+                        placeholder="e.g. RAY1"
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-surface-subtle border border-line text-xs font-mono font-bold uppercase text-calm-600 outline-none focus:border-calm-600"
+                      />
+                    </div>
                     <div>
                       <label className="text-[10px] text-ink-muted block mb-0.5">Stock Qty</label>
                       <input
@@ -537,8 +603,22 @@ export const StockTab: React.FC = () => {
                 /* Clean Calm Stock Row — no delete icons between names */
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <h4 className="text-sm font-bold text-ink truncate">{formatProductName(product.name)}</h4>
+                      {product.brand && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 font-semibold border border-indigo-500/20">
+                          {product.brand}
+                        </span>
+                      )}
+                      {product.tagId && (
+                        <span
+                          title={`Say "2 ${product.tagId}" on Counter Billing to bill this exact product`}
+                          className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-calm-600/15 text-calm-700 dark:text-calm-300 font-mono font-bold border border-calm-500/25"
+                        >
+                          <Tag className="w-2.5 h-2.5" />
+                          {product.tagId}
+                        </span>
+                      )}
                       {product.category && (
                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary font-medium">
                           {product.category}
@@ -660,10 +740,80 @@ export const StockTab: React.FC = () => {
                       setNewGstRate(suggestGstForProduct(val, newCategory).gstRate);
                     }
                   }}
-                  placeholder="e.g. Tata Salt 1kg"
+                  placeholder="e.g. Cotton Shirt or Tata Salt 1kg"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-surface-subtle border border-line text-sm text-ink outline-none focus:border-calm-600"
                   autoFocus
                 />
+              </div>
+
+              {/* Brand Name + Unique Tag ID */}
+              <div className="p-3 rounded-xl bg-calm-50/70 dark:bg-calm-900/20 border border-calm-500/25 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="text-xs font-semibold text-ink-secondary block mb-1">
+                      Brand Name
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="new-stock-brand-input"
+                      value={newBrand}
+                      onChange={e => setNewBrand(e.target.value)}
+                      placeholder="e.g. Raymond / Peter England"
+                      className="w-full px-3 py-2 rounded-xl bg-surface border border-line text-xs text-ink outline-none focus:border-calm-600"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-ink-secondary flex items-center gap-1">
+                        <Tag className="w-3 h-3 text-calm-600" />
+                        Unique Tag ID
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const suggested = generateUniqueTagId(newName || 'Item', newBrand, catalog);
+                          setNewTagId(suggested);
+                          setTagError(null);
+                        }}
+                        className="text-[10px] font-bold text-calm-600 hover:underline flex items-center gap-0.5"
+                      >
+                        <Sparkles className="w-2.5 h-2.5" />
+                        Auto-Tag
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      data-testid="new-stock-tag-input"
+                      value={newTagId}
+                      onChange={e => {
+                        const formatted = formatTagId(e.target.value);
+                        setNewTagId(formatted);
+                        if (formatted) {
+                          const conflict = findTagConflict(formatted, catalog);
+                          setTagError(
+                            conflict
+                              ? `Already used by ${conflict.name}${conflict.brand ? ` (${conflict.brand})` : ''}`
+                              : null
+                          );
+                        } else {
+                          setTagError(null);
+                        }
+                      }}
+                      placeholder={`Auto (e.g. ${generateUniqueTagId(newName || 'Cotton Shirt', newBrand, catalog)})`}
+                      className={`w-full px-3 py-2 rounded-xl bg-surface border text-xs font-mono font-bold uppercase text-ink outline-none ${
+                        tagError ? 'border-rose-500 focus:border-rose-600' : 'border-line focus:border-calm-600'
+                      }`}
+                    />
+                  </div>
+                </div>
+                {tagError ? (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">{tagError}</p>
+                ) : (
+                  <p className="text-[10px] text-ink-muted">
+                    Short Tag ID lets different brands share the same product name — just say{' '}
+                    <strong className="text-ink">"2 {newTagId || generateUniqueTagId(newName || 'Shirt', newBrand, catalog)}"</strong> at Counter Billing.
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-3 gap-2.5">
@@ -787,7 +937,7 @@ export const StockTab: React.FC = () => {
                 </label>
               )}
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="text-xs font-semibold text-ink-secondary block mb-1">Opening Stock</label>
                   <input
@@ -809,15 +959,25 @@ export const StockTab: React.FC = () => {
                     className="w-full px-3 py-2.5 rounded-xl bg-surface-subtle border border-line text-sm font-mono text-ink outline-none focus:border-calm-600"
                   />
                 </div>
-                <div>
+                <div className="col-span-2 sm:col-span-1">
                   <label className="text-xs font-semibold text-ink-secondary block mb-1">Barcode (Opt)</label>
-                  <input
-                    type="text"
-                    value={newBarcode}
-                    onChange={e => setNewBarcode(e.target.value)}
-                    placeholder="890123..."
-                    className="w-full px-3 py-2.5 rounded-xl bg-surface-subtle border border-line text-xs font-mono text-ink outline-none focus:border-calm-600"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newBarcode}
+                      onChange={e => setNewBarcode(e.target.value)}
+                      placeholder="Scan / EAN"
+                      className="flex-1 min-w-0 px-2.5 py-2.5 rounded-xl bg-surface-subtle border border-line text-xs font-mono text-ink outline-none focus:border-calm-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setScannerTarget('new-item')}
+                      title="Scan product barcode with camera"
+                      className="p-2.5 rounded-xl bg-surface-muted hover:bg-calm-600/15 border border-line hover:border-calm-600 text-calm-600 transition-colors shrink-0"
+                    >
+                      <ScanBarcode className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -835,6 +995,32 @@ export const StockTab: React.FC = () => {
 
       <BulkStockModal isOpen={isBulkModalOpen} onClose={() => setIsBulkModalOpen(false)} />
       <BillUploadModal isOpen={isBillUploadOpen} onClose={() => setIsBillUploadOpen(false)} />
+      <BarcodeScannerModal
+        isOpen={scannerTarget !== null}
+        catalog={catalog}
+        mode={scannerTarget === 'new-item' ? 'register' : 'lookup'}
+        onClose={() => setScannerTarget(null)}
+        onBarcodeDetected={code => {
+          const clean = code.trim();
+          if (!clean) return;
+          if (scannerTarget === 'new-item') {
+            setNewBarcode(clean);
+            const existing = catalog.find(p => p.barcode === clean);
+            if (existing) {
+              addToast(
+                `Barcode ${clean} already exists on "${existing.name}"${existing.brand ? ` (${existing.brand})` : ''}.`,
+                'info',
+                'Existing Barcode'
+              );
+            } else {
+              addToast(`Captured barcode: ${clean}`, 'success');
+            }
+          } else {
+            setSearchQuery(clean);
+          }
+          setScannerTarget(null);
+        }}
+      />
     </div>
   );
 };

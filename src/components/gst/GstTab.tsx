@@ -1,7 +1,14 @@
 import React, { useState, useMemo } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { formatINR } from '../../utils/currency';
+import {
+  toPaisa,
+  fromPaisa,
+  calcExclusiveGstPaisa,
+  extractInclusiveGstPaisa
+} from '../../utils/moneyMath';
 import { suggestGstForProduct } from '../../utils/gstRates';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 import { triggerFileDownload } from '../../utils/receiptGen';
 import {
   Calculator, FileText, Globe, Search, CheckCircle2, ArrowRightLeft,
@@ -45,61 +52,62 @@ export const GstTab: React.FC = () => {
 
   const hasGstNumber = Boolean(settings.gstNumber && settings.gstNumber.trim().length >= 5);
 
-  // Calculator math
+  // Calculator math (deterministic integer-paisa)
   const calc = useMemo(() => {
     const raw = Math.max(0, parseFloat(calcAmount) || 0);
-    let base = raw;
-    let totalGst = 0;
-    let total = raw;
+    const rawPaisa = toPaisa(raw);
+    const breakdown = calcMode === 'exclusive'
+      ? calcExclusiveGstPaisa(rawPaisa, calcRate, calcSupply)
+      : extractInclusiveGstPaisa(rawPaisa, calcRate, calcSupply);
 
-    if (calcMode === 'exclusive') {
-      base = raw;
-      totalGst = raw * (calcRate / 100);
-      total = raw + totalGst;
-    } else {
-      base = raw / (1 + calcRate / 100);
-      totalGst = raw - base;
-      total = raw;
-    }
-
-    const cgst = calcSupply === 'intra' ? totalGst / 2 : 0;
-    const sgst = calcSupply === 'intra' ? totalGst / 2 : 0;
-    const igst = calcSupply === 'inter' ? totalGst : 0;
-
-    return { base, totalGst, total, cgst, sgst, igst };
+    return {
+      base: fromPaisa(breakdown.taxablePaisa),
+      totalGst: fromPaisa(breakdown.gstPaisa),
+      total: fromPaisa(breakdown.totalPaisa),
+      cgst: fromPaisa(breakdown.cgstPaisa),
+      sgst: fromPaisa(breakdown.sgstPaisa),
+      igst: fromPaisa(breakdown.igstPaisa)
+    };
   }, [calcAmount, calcRate, calcMode, calcSupply]);
 
-  // Output GST Collected (Selling Bills) vs Input GST Paid (Stock Purchases + Vendor Purchases)
+  // Output GST Collected (Selling Bills) vs Input GST Paid (Stock Purchases + Vendor Purchases) — integer-paisa
   const taxSummary = useMemo(() => {
-    let outCgst = 0;
-    let outSgst = 0;
-    let outIgst = 0;
-    let outTaxable = 0;
+    let outCgstPaisa = 0;
+    let outSgstPaisa = 0;
+    let outIgstPaisa = 0;
+    let outTaxablePaisa = 0;
 
     bills.forEach(b => {
-      const sub = b.subtotalAmount ?? b.totalAmount;
-      const gst = b.gstAmount ?? 0;
-      outTaxable += sub;
-      if (b.supplyType === 'inter') outIgst += gst;
-      else {
-        outCgst += gst / 2;
-        outSgst += gst / 2;
+      const subPaisa = toPaisa(b.subtotalAmount ?? b.totalAmount);
+      const gstPaisa = toPaisa(b.gstAmount ?? 0);
+      outTaxablePaisa += subPaisa;
+      if (b.supplyType === 'inter') {
+        outIgstPaisa += b.igstAmount !== undefined ? toPaisa(b.igstAmount) : gstPaisa;
+      } else if (b.cgstAmount !== undefined && b.sgstAmount !== undefined) {
+        outCgstPaisa += toPaisa(b.cgstAmount);
+        outSgstPaisa += toPaisa(b.sgstAmount);
+      } else {
+        const cgst = Math.floor(gstPaisa / 2);
+        outCgstPaisa += cgst;
+        outSgstPaisa += gstPaisa - cgst;
       }
     });
 
-    let inCgst = 0;
-    let inSgst = 0;
-    let inIgst = 0;
-    let inTaxable = 0;
+    let inCgstPaisa = 0;
+    let inSgstPaisa = 0;
+    let inIgstPaisa = 0;
+    let inTaxablePaisa = 0;
 
     // 1. Input GST Paid on Stock Restocks & Uploaded Bills
     stockPurchases.forEach(sp => {
-      const gst = sp.gstAmount || 0;
-      inTaxable += sp.baseCost || 0;
-      if (sp.supplyType === 'inter') inIgst += gst;
-      else {
-        inCgst += gst / 2;
-        inSgst += gst / 2;
+      const gstPaisa = toPaisa(sp.gstAmount || 0);
+      inTaxablePaisa += toPaisa(sp.baseCost || 0);
+      if (sp.supplyType === 'inter') {
+        inIgstPaisa += gstPaisa;
+      } else {
+        const cgst = Math.floor(gstPaisa / 2);
+        inCgstPaisa += cgst;
+        inSgstPaisa += gstPaisa - cgst;
       }
     });
 
@@ -108,28 +116,43 @@ export const GstTab: React.FC = () => {
       v.purchases.forEach(p => {
         if (p.skipGstCredit) return;
         const rate = p.gstRate ?? 0;
-        const gst = p.gstAmount ?? (rate > 0 ? p.amount - p.amount / (1 + rate / 100) : 0);
-        inTaxable += p.amount - gst;
-        if (p.supplyType === 'inter') inIgst += gst;
-        else {
-          inCgst += gst / 2;
-          inSgst += gst / 2;
+        const amtPaisa = toPaisa(p.amount);
+        const gstPaisa = p.gstAmount !== undefined
+          ? toPaisa(p.gstAmount)
+          : rate > 0
+          ? extractInclusiveGstPaisa(amtPaisa, rate, p.supplyType || 'intra').gstPaisa
+          : 0;
+        inTaxablePaisa += amtPaisa - gstPaisa;
+        if (p.supplyType === 'inter') {
+          inIgstPaisa += gstPaisa;
+        } else {
+          const cgst = Math.floor(gstPaisa / 2);
+          inCgstPaisa += cgst;
+          inSgstPaisa += gstPaisa - cgst;
         }
       });
     });
 
-    const totalOutput = Math.round((outCgst + outSgst + outIgst) * 100) / 100;
-    const totalInput = Math.round((inCgst + inSgst + inIgst) * 100) / 100;
-    const netPayable = Math.round((totalOutput - totalInput) * 100) / 100;
+    const totalOutputPaisa = outCgstPaisa + outSgstPaisa + outIgstPaisa;
+    const totalInputPaisa = inCgstPaisa + inSgstPaisa + inIgstPaisa;
+    const netPayablePaisa = totalOutputPaisa - totalInputPaisa;
 
     return {
-      outTaxable, outCgst, outSgst, outIgst, totalOutput,
-      inTaxable, inCgst, inSgst, inIgst, totalInput,
-      netPayable
+      outTaxable: fromPaisa(outTaxablePaisa),
+      outCgst: fromPaisa(outCgstPaisa),
+      outSgst: fromPaisa(outSgstPaisa),
+      outIgst: fromPaisa(outIgstPaisa),
+      totalOutput: fromPaisa(totalOutputPaisa),
+      inTaxable: fromPaisa(inTaxablePaisa),
+      inCgst: fromPaisa(inCgstPaisa),
+      inSgst: fromPaisa(inSgstPaisa),
+      inIgst: fromPaisa(inIgstPaisa),
+      totalInput: fromPaisa(totalInputPaisa),
+      netPayable: fromPaisa(netPayablePaisa)
     };
   }, [bills, vendorKhata, stockPurchases]);
 
-  // Idea #4: GSTR-1 Monthly Slab Summary (grouped by item-level GST rates)
+  // Idea #4: GSTR-1 Monthly Slab Summary (grouped by item-level GST rates in integer-paisa)
   const gstr1Slabs = useMemo(() => {
     const now = new Date();
     const monthBills = bills.filter(b => {
@@ -137,43 +160,61 @@ export const GstTab: React.FC = () => {
       return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
     });
 
-    const map = new Map<number, { rate: number; bills: number; taxable: number; cgst: number; sgst: number; igst: number }>();
+    const map = new Map<number, { rate: number; bills: number; taxablePaisa: number; cgstPaisa: number; sgstPaisa: number; igstPaisa: number }>();
     monthBills.forEach(b => {
       const hasPerItemGst = Array.isArray(b.items) && b.items.some(it => typeof it.gstRate === 'number');
       if (hasPerItemGst) {
         const seenSlabsInBill = new Set<number>();
         b.items.forEach(it => {
           const rate = it.gstRate ?? 0;
-          const gst = it.gstAmount ?? Math.round(it.subtotal * (rate / 100) * 100) / 100;
-          const entry = map.get(rate) || { rate, bills: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
+          const subPaisa = toPaisa(it.subtotal);
+          const gstPaisa = it.gstAmount !== undefined
+            ? toPaisa(it.gstAmount)
+            : calcExclusiveGstPaisa(subPaisa, rate, b.supplyType || 'intra').gstPaisa;
+          const entry = map.get(rate) || { rate, bills: 0, taxablePaisa: 0, cgstPaisa: 0, sgstPaisa: 0, igstPaisa: 0 };
           if (!seenSlabsInBill.has(rate)) {
             entry.bills += 1;
             seenSlabsInBill.add(rate);
           }
-          entry.taxable += it.subtotal;
-          if (b.supplyType === 'inter') entry.igst += gst;
-          else {
-            entry.cgst += gst / 2;
-            entry.sgst += gst / 2;
+          entry.taxablePaisa += subPaisa;
+          if (b.supplyType === 'inter') {
+            entry.igstPaisa += it.igstAmount !== undefined ? toPaisa(it.igstAmount) : gstPaisa;
+          } else if (it.cgstAmount !== undefined && it.sgstAmount !== undefined) {
+            entry.cgstPaisa += toPaisa(it.cgstAmount);
+            entry.sgstPaisa += toPaisa(it.sgstAmount);
+          } else {
+            const cgst = Math.floor(gstPaisa / 2);
+            entry.cgstPaisa += cgst;
+            entry.sgstPaisa += gstPaisa - cgst;
           }
           map.set(rate, entry);
         });
       } else {
         const rate = b.gstRateApplied ?? (b.gstAmount && b.gstAmount > 0 ? settings.gstRate : 0);
-        const gst = b.gstAmount ?? 0;
-        const taxable = b.subtotalAmount ?? b.totalAmount - gst;
-        const entry = map.get(rate) || { rate, bills: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
+        const gstPaisa = toPaisa(b.gstAmount ?? 0);
+        const taxablePaisa = toPaisa(b.subtotalAmount ?? b.totalAmount) - (b.subtotalAmount === undefined ? gstPaisa : 0);
+        const entry = map.get(rate) || { rate, bills: 0, taxablePaisa: 0, cgstPaisa: 0, sgstPaisa: 0, igstPaisa: 0 };
         entry.bills += 1;
-        entry.taxable += taxable;
-        if (b.supplyType === 'inter') entry.igst += gst;
+        entry.taxablePaisa += taxablePaisa;
+        if (b.supplyType === 'inter') entry.igstPaisa += gstPaisa;
         else {
-          entry.cgst += gst / 2;
-          entry.sgst += gst / 2;
+          const cgst = Math.floor(gstPaisa / 2);
+          entry.cgstPaisa += cgst;
+          entry.sgstPaisa += gstPaisa - cgst;
         }
         map.set(rate, entry);
       }
     });
-    return Array.from(map.values()).sort((a, b) => a.rate - b.rate);
+    return Array.from(map.values())
+      .map(e => ({
+        rate: e.rate,
+        bills: e.bills,
+        taxable: fromPaisa(e.taxablePaisa),
+        cgst: fromPaisa(e.cgstPaisa),
+        sgst: fromPaisa(e.sgstPaisa),
+        igst: fromPaisa(e.igstPaisa)
+      }))
+      .sort((a, b) => a.rate - b.rate);
   }, [bills, settings.gstRate]);
 
   const handleSaveGstNumber = (e: React.FormEvent) => {
@@ -592,7 +633,7 @@ export const GstTab: React.FC = () => {
               type="text"
               value={lookupQuery}
               onChange={e => setLookupQuery(e.target.value)}
-              placeholder="Check GST rate online for any product (e.g. Parle-G, Rice, Medicine)..."
+              placeholder={getCategoryExamples(settings.shopCategory).gstSearchPlaceholder}
               className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface-subtle border border-line text-xs text-ink outline-none focus:border-calm-600"
             />
           </div>

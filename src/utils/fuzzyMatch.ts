@@ -1,4 +1,5 @@
 import { Product } from '../types';
+import { normalizeTagLookup } from './tagUtils';
 
 /**
  * Normalizes input text by removing extra punctuation, lowercase, and trimming.
@@ -107,14 +108,31 @@ export interface MatchResult {
   product: Product;
   score: number;
   matchedAlias?: string;
+  matchedByTag?: boolean;
 }
 
 /**
- * Finds the closest matching product from catalog for a given search query
+ * Finds the closest matching product from catalog for a given search query.
+ * Deterministic exact Tag ID / Barcode match always wins with score 1.0.
  */
 export function findBestProductMatch(query: string, catalog: Product[]): MatchResult | null {
   const normQuery = normalizeText(query);
   if (!normQuery) return null;
+
+  // 0. Exact Tag ID or Barcode match (highest priority — disambiguates identical product names)
+  const strippedTagQuery = normalizeTagLookup(
+    normQuery.replace(/^(?:tag|code|id|no|number)\s+/i, '')
+  );
+  if (strippedTagQuery) {
+    for (const product of catalog) {
+      if (product.tagId && normalizeTagLookup(product.tagId) === strippedTagQuery) {
+        return { product, score: 1.0, matchedByTag: true };
+      }
+      if (product.barcode && normalizeTagLookup(product.barcode) === strippedTagQuery) {
+        return { product, score: 1.0, matchedByTag: true };
+      }
+    }
+  }
 
   let bestResult: MatchResult | null = null;
   let highestScore = 0;
@@ -125,6 +143,20 @@ export function findBestProductMatch(query: string, catalog: Product[]): MatchRe
     if (nameScore > highestScore) {
       highestScore = nameScore;
       bestResult = { product, score: nameScore };
+    }
+
+    // Check brand + name combinations (e.g., "raymond cotton shirt" or "cotton shirt raymond")
+    if (product.brand && product.brand.trim()) {
+      const brandNameScore = calculateSimilarity(normQuery, `${product.brand} ${product.name}`);
+      if (brandNameScore > highestScore) {
+        highestScore = brandNameScore;
+        bestResult = { product, score: brandNameScore };
+      }
+      const nameBrandScore = calculateSimilarity(normQuery, `${product.name} ${product.brand}`);
+      if (nameBrandScore > highestScore) {
+        highestScore = nameBrandScore;
+        bestResult = { product, score: nameBrandScore };
+      }
     }
 
     // Check all aliases
@@ -139,7 +171,7 @@ export function findBestProductMatch(query: string, catalog: Product[]): MatchRe
     }
   }
 
-  // Acceptance threshold (0.60 allows typos like "balaji wafer" for "Balaji Masala Wafers")
+  // Acceptance threshold (0.58 allows typos like "balaji wafer" for "Balaji Masala Wafers")
   if (bestResult && highestScore >= 0.58) {
     return bestResult;
   }

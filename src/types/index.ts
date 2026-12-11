@@ -10,6 +10,31 @@ export interface AuthUser {
   createdAt: string;
 }
 
+export interface AccountStoreSnapshot {
+  settings: StoreSettings;
+  catalog: Product[];
+  deletedProductIds: string[];
+  bills: Bill[];
+  udhaarKhata: UdhaarEntry[];
+  vendorKhata: VendorEntry[];
+  cashBankTransactions: CashBankTransaction[];
+  stockLeakage: StockLeakageRecord[];
+  stockPurchases: StockPurchaseRecord[];
+  walletBalance: number;
+  walletTransactions: WalletTransaction[];
+  merchantVocabAliases?: Record<string, string>;
+}
+
+export interface SavedAccountProfile {
+  accountKey: string;
+  authUser: AuthUser;
+  storeName: string;
+  shopCategory: ShopCategory;
+  shopSyncId: string;
+  lastUsedAt: string;
+  snapshot: AccountStoreSnapshot;
+}
+
 export type ShopCategory =
   | 'Kirana & Grocery'
   | 'Pharmacy & Medical'
@@ -25,6 +50,8 @@ export type ShopCategory =
 export interface Product {
   id: string;
   name: string;
+  brand?: string;
+  tagId?: string;
   aliases: string[];
   buyingPrice: number;
   sellingPrice: number;
@@ -38,9 +65,15 @@ export interface Product {
   unit?: string; // e.g. "kg", "pkt", "pcs"
 }
 
+export type BillingStage = 'DRAFT' | 'CONFIRMED' | 'FINALISED';
+export type UpiVerificationStatus = 'QR_GENERATED' | 'CUSTOMER_INITIATED' | 'MERCHANT_CONFIRMED';
+export type BillTransactionType = 'SALE' | 'RETURN';
+
 export interface BillItem {
   productId: string;
   name: string;
+  brand?: string;
+  tagId?: string;
   qty: number;
   unit?: string;
   sellingPrice: number;
@@ -48,9 +81,17 @@ export interface BillItem {
   subtotal: number;
   gstRate?: number;
   gstAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
   flagged?: boolean;
   flagReason?: string;
   confirmed?: boolean;
+  spokenPhrase?: string;
+  matchConfidence?: number;
+  matchedByAlias?: boolean;
+  matchedByTag?: boolean;
+  ambiguityPair?: [number, number];
 }
 
 export type BillPaymentMode = 'Cash' | 'UPI' | 'Card' | 'Udhaar';
@@ -58,11 +99,18 @@ export type SettlementPaymentMode = 'Cash' | 'UPI' | 'Card';
 
 export interface Bill {
   id: string;
+  idempotencyKey?: string;
+  billingStage?: BillingStage;
+  upiPaymentStatus?: UpiVerificationStatus;
+  transactionType?: BillTransactionType;
   createdAt: string;
   paymentMode: BillPaymentMode;
   items: BillItem[];
   subtotalAmount?: number;
   gstAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
   gstRateApplied?: number;
   supplyType?: 'intra' | 'inter';
   totalAmount: number;
@@ -216,7 +264,12 @@ export interface ParsedBillingCommand {
   type: CommandType;
   rawText: string;
   productName?: string;
+  spokenQuery?: string;
   matchedProduct?: Product;
+  matchScore?: number;
+  matchedByMerchantAlias?: boolean;
+  matchedByTag?: boolean;
+  isReturn?: boolean;
   qty?: number;
   unit?: string;
   price?: number;
@@ -227,6 +280,26 @@ export interface ParsedBillingCommand {
     originalQty?: number;
     alternateQty?: number;
     reason: string;
+  };
+}
+
+export interface ShopBackupPayload {
+  app: 'VaniVyapar';
+  schemaVersion: 1;
+  exportedAt: string;
+  data: {
+    settings: StoreSettings;
+    catalog: Product[];
+    deletedProductIds: string[];
+    bills: Bill[];
+    udhaarKhata: UdhaarEntry[];
+    vendorKhata: VendorEntry[];
+    cashBankTransactions: CashBankTransaction[];
+    stockLeakage: StockLeakageRecord[];
+    stockPurchases: StockPurchaseRecord[];
+    walletBalance: number;
+    walletTransactions: WalletTransaction[];
+    merchantVocabAliases: Record<string, string>;
   };
 }
 
@@ -255,6 +328,7 @@ export interface StoreSettings {
   storeName: string;
   ownerName: string;
   shopCategory: ShopCategory;
+  shopSyncId?: string;
   gstNumber: string;
   gstEnabled: boolean;
   gstRate: number; // e.g., 5, 12, 18
@@ -278,4 +352,5 @@ export interface StoreSettings {
   secondaryLocale: Locale; // Default 'hi-IN', customizable to any of the 23 Indian languages
   theme: 'light' | 'dark';
   locale: Locale;
+  useSarvamNeuralTts?: boolean; // Optional Sarvam Bulbul V4 Flash toggle for AI Manager briefings (default false = ₹0 window.speechSynthesis)
 }

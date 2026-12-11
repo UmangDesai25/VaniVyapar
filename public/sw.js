@@ -1,8 +1,10 @@
-const CACHE_NAME = 'vanivyapar-shell-v1';
+const CACHE_NAME = 'vanivyapar-shell-v2';
 const CORE_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
+  '/logo.png',
+  '/logo-mark.png',
   '/icon-192.png',
   '/icon-512.png',
   '/icon.svg'

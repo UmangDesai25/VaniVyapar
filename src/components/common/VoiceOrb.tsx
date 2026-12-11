@@ -9,6 +9,7 @@ interface VoiceOrbProps {
   stream: MediaStream | null;
   onToggleListening: () => void;
   statusLabel?: string;
+  hintText?: string;
 }
 
 export const VoiceOrb: React.FC<VoiceOrbProps> = ({
@@ -17,7 +18,8 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
   interimTranscript,
   stream,
   onToggleListening,
-  statusLabel
+  statusLabel,
+  hintText = 'Try saying: "2 balaji masala" or "1 amul milk"'
 }) => {
   const frequencies = useAudioVisualizer(isListening, stream);
   const displayText = interimTranscript || transcript;
@@ -45,7 +47,7 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
           <div className="text-center">
             <span className="text-xs text-ink-muted font-medium flex items-center justify-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-calm-600" />
-              Try saying: "2 balaji masala" or "1 amul milk"
+              {hintText}
             </span>
           </div>
         )}
@@ -97,7 +99,7 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
           {isListening ? 'Tap to finish speaking' : statusLabel || 'Tap to Speak Bill'}
         </p>
         <p className="text-[10px] text-ink-muted mt-0.5">
-          Audio stays on your browser speech engine; raw audio is never recorded.
+          Uses configured .env Speech API when online; typed input &amp; Tap Staples always work offline.
         </p>
       </div>
     </div>

@@ -24,7 +24,9 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { getSpeechAdapter, isSpeechSupported } from '../../services/speechAdapter';
+import { speakHybridTts } from '../../services/ttsService';
 import { formatINR } from '../../utils/currency';
+import { getCategoryExamples } from '../../utils/categoryCatalogs';
 
 type SimulatorMode = 'cash_bill' | 'udhaar' | 'paid';
 
@@ -47,26 +49,34 @@ interface WishlistEntry {
 
 const WISHLIST_STORAGE_KEY = 'vanivyapar_hardware_wishlist_v1';
 
-const PRESET_CASH_ITEMS: SimItem[] = [
-  { name: 'Balaji Wafers', qty: 2, unitPrice: 20, gstRate: 12 },
-  { name: 'Amul Gold Milk', qty: 1, unitPrice: 25, gstRate: 0 }
-];
-
-const PRESET_UDHAAR_ITEMS: SimItem[] = [
-  { name: 'Basmati Rice Bag (25kg)', qty: 1, unitPrice: 1350, gstRate: 5 }
-];
-
 export const CounterTerminalTab: React.FC = () => {
   const { settings, addToast, locale } = useStore();
+  const categoryExamples = getCategoryExamples(settings.shopCategory);
+  const presetCashTotal = categoryExamples.terminalCashItems.reduce(
+    (sum, i) => sum + i.qty * i.unitPrice,
+    0
+  );
+  const presetUdhaarTotal = categoryExamples.terminalUdhaarItems.reduce(
+    (sum, i) => sum + i.qty * i.unitPrice,
+    0
+  );
   const simulatorRef = useRef<HTMLDivElement | null>(null);
   const wishlistRef = useRef<HTMLDivElement | null>(null);
 
   // Simulator state
   const [simMode, setSimMode] = useState<SimulatorMode>('cash_bill');
-  const [simItems, setSimItems] = useState<SimItem[]>(PRESET_CASH_ITEMS);
+  const [simItems, setSimItems] = useState<SimItem[]>(categoryExamples.terminalCashItems);
   const [simCustomer, setSimCustomer] = useState<string>('');
-  const [spokenCommand, setSpokenCommand] = useState<string>('"2 Balaji Wafers, 1 Amul Milk"');
+  const [spokenCommand, setSpokenCommand] = useState<string>(categoryExamples.terminalCashCommand);
   const [isMicListening, setIsMicListening] = useState(false);
+
+  useEffect(() => {
+    const ex = getCategoryExamples(settings.shopCategory);
+    setSimMode('cash_bill');
+    setSimItems(ex.terminalCashItems);
+    setSimCustomer('');
+    setSpokenCommand(ex.terminalCashCommand);
+  }, [settings.shopCategory]);
   const [waveActive, setWaveActive] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [lastSyncMs, setLastSyncMs] = useState<number>(165);
@@ -167,17 +177,9 @@ export const CounterTerminalTab: React.FC = () => {
       // ignore Web Audio blocks
     }
 
-    // Optional voice confirmation over browser speech synthesis
-    if (spokenSummary && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(spokenSummary);
-        utter.lang = 'en-IN';
-        utter.rate = 1.02;
-        window.speechSynthesis.speak(utter);
-      } catch {
-        // ignore speech synthesis blocks
-      }
+    // Instant ₹0 offline browser voice confirmation (gu-IN / hi-IN / en-IN)
+    if (spokenSummary) {
+      speakHybridTts(spokenSummary, locale || 'en-IN', { useSarvamNeural: false }).catch(() => {});
     }
   };
 
@@ -190,28 +192,28 @@ export const CounterTerminalTab: React.FC = () => {
 
   const handlePresetCash = () => {
     setSimMode('cash_bill');
-    setSimItems(PRESET_CASH_ITEMS);
+    setSimItems(categoryExamples.terminalCashItems);
     setSimCustomer('');
-    setSpokenCommand('"2 Balaji Wafers, 1 Amul Milk"');
+    setSpokenCommand(categoryExamples.terminalCashCommand);
     triggerSyncPulse();
   };
 
   const handlePresetUdhaar = () => {
+    const udhaarLabel = categoryExamples.terminalUdhaarItems[0]?.name || 'Order';
     setSimMode('udhaar');
-    setSimItems(PRESET_UDHAAR_ITEMS);
+    setSimItems(categoryExamples.terminalUdhaarItems);
     setSimCustomer('Ramesh Bhai');
-    setSpokenCommand('"Ramesh Bhai ko 1 Rice Bag Udhaar"');
+    setSpokenCommand(categoryExamples.terminalUdhaarCommand);
     triggerSyncPulse();
-    playSoundboxChime('1 Rice Bag added to Ramesh Bhai Udhaar Khata');
+    playSoundboxChime(`1 ${udhaarLabel} added to Ramesh Bhai Udhaar Khata`);
   };
 
   const handlePresetUpiScan = () => {
-    // Ensure cash bill of ₹65 is shown if previously in Udhaar state so the ₹65 Received state matches cleanly
     if (simMode === 'udhaar') {
-      setSimItems(PRESET_CASH_ITEMS);
+      setSimItems(categoryExamples.terminalCashItems);
       setSimCustomer('');
     }
-    const receivedAmount = simMode === 'udhaar' ? 65 : simTotal;
+    const receivedAmount = simMode === 'udhaar' ? presetCashTotal : simTotal;
     setSimMode('paid');
     setSpokenCommand('Customer Scanned Counter QR');
     triggerSyncPulse();
@@ -250,11 +252,11 @@ export const CounterTerminalTab: React.FC = () => {
         if (lower.includes('udhaar') || lower.includes('udhar') || lower.includes('khata')) {
           const nameMatch = transcript.match(/^([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+ko\b/i);
           setSimCustomer(nameMatch ? nameMatch[1] : 'Walk-in Customer');
-          setSimItems(PRESET_UDHAAR_ITEMS);
+          setSimItems(categoryExamples.terminalUdhaarItems);
           setSimMode('udhaar');
         } else {
           setSimCustomer('');
-          setSimItems(PRESET_CASH_ITEMS);
+          setSimItems(categoryExamples.terminalCashItems);
           setSimMode('cash_bill');
         }
         triggerSyncPulse();
@@ -647,9 +649,9 @@ export const CounterTerminalTab: React.FC = () => {
                   }`}
                 >
                   <div>
-                    <p className="text-sm font-bold">1. &quot;2 Balaji Wafers, 1 Amul Milk&quot;</p>
+                    <p className="text-sm font-bold">1. {categoryExamples.terminalCashCommand}</p>
                     <p className="text-xs text-ink-muted mt-0.5">
-                      Cash Sale → Generates itemized ₹65 bill + dynamic scannable UPI QR
+                      Cash Sale → Generates itemized {formatINR(presetCashTotal)} bill + dynamic scannable UPI QR
                     </p>
                   </div>
                   <QrCode className="w-5 h-5 text-calm-600 shrink-0" />
@@ -666,9 +668,9 @@ export const CounterTerminalTab: React.FC = () => {
                   }`}
                 >
                   <div>
-                    <p className="text-sm font-bold">2. &quot;Ramesh Bhai ko 1 Rice Bag Udhaar&quot;</p>
+                    <p className="text-sm font-bold">2. {categoryExamples.terminalUdhaarCommand}</p>
                     <p className="text-xs text-ink-muted mt-0.5">
-                      Udhaar Sale → Logs ₹1,350 directly to customer Khata with confirmation
+                      Udhaar Sale → Logs {formatINR(presetUdhaarTotal)} directly to customer Khata with confirmation
                     </p>
                   </div>
                   <BookOpen className="w-5 h-5 text-amber-600 shrink-0" />
@@ -687,7 +689,7 @@ export const CounterTerminalTab: React.FC = () => {
                   <div>
                     <p className="text-sm font-bold">3. &quot;Simulate Customer UPI Scan&quot;</p>
                     <p className="text-xs text-ink-muted mt-0.5">
-                      Triggers &quot;₹65 Received — Bill Saved&quot; + plays 3W speaker chime
+                      Triggers &quot;{formatINR(presetCashTotal)} Received — Bill Saved&quot; + plays 3W speaker chime
                     </p>
                   </div>
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
@@ -988,7 +990,7 @@ export const CounterTerminalTab: React.FC = () => {
                     required
                     value={shopNameInput}
                     onChange={e => setShopNameInput(e.target.value)}
-                    placeholder="e.g., Sharma Kirana Store"
+                    placeholder={categoryExamples.shopPlaceholder}
                     className="w-full px-3.5 py-2.5 rounded-xl bg-surface border border-line text-sm text-ink focus:outline-none focus:ring-2 focus:ring-calm-600/40"
                   />
                 </div>

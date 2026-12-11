@@ -13,6 +13,7 @@ export function useVoiceRecognition({ locale, onCommandFinalized }: UseVoiceReco
   const [interimTranscript, setInterimTranscript] = useState('');
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
+  const [lastError, setLastError] = useState<string | null>(null);
 
   const adapter = getSpeechAdapter();
   const simulationTimerRef = useRef<any>(null);
@@ -32,6 +33,17 @@ export function useVoiceRecognition({ locale, onCommandFinalized }: UseVoiceReco
 
     setTranscript('');
     setInterimTranscript('');
+    setLastError(null);
+
+    if (!adapter.isSupported()) {
+      setLastError(
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'Voice Mic Offline — Use Tap Staples'
+          : 'Configure VITE_STT_API_KEY in .env or use text / Tap Staples'
+      );
+      setIsListening(false);
+      return;
+    }
 
     // Request mic stream for audio visualizer
     try {
@@ -60,11 +72,10 @@ export function useVoiceRecognition({ locale, onCommandFinalized }: UseVoiceReco
       },
       onError: (err) => {
         console.warn('Speech recognition error:', err);
+        setLastError(err);
         setIsListening(false);
       }
     });
-
-    setIsListening(true);
   }, [adapter, isSimulating, stream]);
 
   const stopListening = useCallback(() => {
@@ -123,6 +134,7 @@ export function useVoiceRecognition({ locale, onCommandFinalized }: UseVoiceReco
     transcript,
     interimTranscript,
     stream,
+    lastError,
     startListening,
     stopListening,
     toggleListening,

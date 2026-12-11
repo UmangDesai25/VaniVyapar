@@ -6,6 +6,7 @@ import { Header } from './components/layout/Header';
 import { BottomNav } from './components/layout/BottomNav';
 import { SettingsModal } from './components/layout/SettingsModal';
 import { ShopCardModal } from './components/common/ShopCardModal';
+import { AccountSwitcherModal } from './components/auth/AccountSwitcherModal';
 import { ToastContainer } from './components/layout/ToastContainer';
 import { BillingTab } from './components/billing/BillingTab';
 import { StockTab } from './components/stock/StockTab';
@@ -105,6 +106,7 @@ export const App: React.FC = () => {
 
       <SettingsModal />
       <ShopCardModal />
+      <AccountSwitcherModal onNavigateToUdhaar={() => setCurrentTab('udhaar')} />
       <ReceiptModal bill={selectedReceiptBill} onClose={handleCloseReceipt} />
       <ToastContainer />
 
